@@ -4,8 +4,10 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <cstdlib>
 #include <random>
+#include <tuple>
 #include <vector>
 
 using namespace ct2n;
@@ -285,6 +287,41 @@ int main() {
         std::printf("PASS fused_conv_pw1_glu max_err=%.2e\n", max_err);
     }
 
+    // Per-row pure-INT32 8x8 SDOT GEMM correctness check (all M%8 tails + accumulate + non-mult-8 N)
+    for (auto [M, N, K, acc] : std::vector<std::tuple<int,int,int,bool>>{
+             {11, 2304, 768, false}, {13, 768, 256, true}, {32, 4608, 768, false},
+             {39, 768, 768, true}, {17, 14965, 768, false}}) {
+        std::mt19937 rng(314 + M + N + K);
+        std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+        std::vector<float> a_f32(static_cast<size_t>(M) * K), w_f32(static_cast<size_t>(N) * K), bias(N);
+        for (auto &v : a_f32) v = dist(rng);
+        for (auto &v : w_f32) v = dist(rng);
+        for (auto &v : bias) v = dist(rng);
+        std::vector<int8_t> aq(a_f32.size());
+        std::vector<float> as_row(M);
+        neon::quantize_row(a_f32.data(), M, K, aq.data(), as_row.data());
+        // Broadcast as_row to K/128 groups so ref::gemm_q8_8x4 computes the exact reference!
+        int ng = K / 128;
+        std::vector<float> as_k128(static_cast<size_t>(M) * ng);
+        for (int m = 0; m < M; ++m)
+            for (int g = 0; g < ng; ++g) as_k128[m * ng + g] = as_row[m];
+        std::vector<int8_t> wq;
+        std::vector<float> ws;
+        make_packed_weight(w_f32, N, K, wq, ws);
+        WeightQ8 W{wq.data(), ws.data(), bias.data(), N, K};
+        std::vector<float> c_ref(static_cast<size_t>(M) * N, 0.5f);
+        std::vector<float> c_row(static_cast<size_t>(M) * N, 0.5f);
+        ref::gemm_q8_8x4(aq.data(), as_k128.data(), W, c_ref.data(), M, N, acc);
+        neon::gemm_q8_row(aq.data(), as_row.data(), W, c_row.data(), M, N, acc, &pool);
+        float max_err = 0.0f;
+        for (size_t i = 0; i < c_ref.size(); ++i) max_err = std::max(max_err, std::fabs(c_ref[i] - c_row[i]));
+        if (max_err > 1e-4f) {
+            std::fprintf(stderr, "FAIL gemm_row M=%d N=%d K=%d acc=%d max_err=%g\n", M, N, K, acc, max_err);
+            return 1;
+        }
+        std::printf("PASS gemm_row M=%3d N=%5d K=%4d acc=%d max_err=%.2e\n", M, N, K, acc, max_err);
+    }
+
     // Explicit 1x8 vs 1x16 GEMV correctness check
     {
         std::mt19937 rng(999);
@@ -317,6 +354,175 @@ int main() {
         std::printf("PASS gemv_1x8/1x16 max_err=%.2e/%.2e\n", e8, e16);
     }
 
+    // Symmetric 6-bit (Q6_sym_G128, 6.125 bpw) GEMM/GEMV + fused SwiGLU + argmax + dequant check + bench
+    auto make_packed_q6 = [](const std::vector<float> &w_f32, int N, int K,
+                             std::vector<uint8_t> &blocks, std::vector<float> &w_deq) {
+        int N_pad = (N + 7) & ~7;
+        int n_panels = N_pad / 8;
+        int n_g128 = K / 128;
+        blocks.assign(static_cast<size_t>(n_panels) * n_g128 * 784, 0);
+        w_deq.assign(static_cast<size_t>(N) * K, 0.0f);
+        for (int p = 0; p < n_panels; ++p) {
+            for (int g = 0; g < n_g128; ++g) {
+                uint8_t *blk = blocks.data() + (static_cast<size_t>(p) * n_g128 + g) * 784;
+                uint8_t u8r[8][128];
+                uint16_t sc16[8];
+                for (int r = 0; r < 8; ++r) {
+                    int n = p * 8 + r;
+                    if (n >= N) { std::memset(u8r[r], 32, 128); sc16[r] = 0; continue; }
+                    const float *row = w_f32.data() + static_cast<size_t>(n) * K + g * 128;
+                    float amax = 0.0f;
+                    for (int k = 0; k < 128; ++k) amax = std::max(amax, std::fabs(row[k]));
+                    __fp16 hs = static_cast<__fp16>((amax > 1e-12f) ? (amax / 31.0f) : 0.0f);
+                    std::memcpy(&sc16[r], &hs, 2);
+                    float sf = static_cast<float>(hs);
+                    float inv = (sf > 1e-12f) ? (1.0f / sf) : 0.0f;
+                    for (int k = 0; k < 128; ++k) {
+                        int v = std::max(-31, std::min(31, static_cast<int>(std::nearbyintf(row[k] * inv))));
+                        u8r[r][k] = static_cast<uint8_t>(v + 32);
+                        w_deq[static_cast<size_t>(n) * K + g * 128 + k] = static_cast<float>(v) * sf;
+                    }
+                }
+                for (int pr = 0; pr < 16; ++pr) {
+                    uint8_t *dst = blk + pr * 48;
+                    int ka = pr * 8, kb = ka + 4;
+                    for (int r = 0; r < 4; ++r) {
+                        for (int j = 0; j < 4; ++j) {
+                            uint8_t ua_lo = u8r[r][ka + j], ua_hi = u8r[r + 4][ka + j];
+                            uint8_t ub_lo = u8r[r][kb + j], ub_hi = u8r[r + 4][kb + j];
+                            dst[ 0 + r * 4 + j] = static_cast<uint8_t>((ua_lo & 0x0F) | ((ua_hi & 0x0F) << 4));
+                            dst[16 + r * 4 + j] = static_cast<uint8_t>((ub_lo & 0x0F) | ((ub_hi & 0x0F) << 4));
+                            dst[32 + r * 4 + j] = static_cast<uint8_t>(
+                                (((ua_hi >> 4) & 3) << 6) | (((ua_lo >> 4) & 3) << 4) |
+                                (((ub_lo >> 4) & 3) << 2) | ((ub_hi >> 4) & 3)
+                            );
+                        }
+                    }
+                }
+                std::memcpy(blk + 768, sc16, 16);
+            }
+        }
+    };
+
+    for (auto [M, N, K, acc] : std::vector<std::tuple<int,int,int,bool>>{
+             {1, 6144, 1024, false}, {1, 1024, 3072, true}, {6, 1024, 3072, false}, {1, 16384, 1024, false}}) {
+        std::mt19937 rng(777 + M + N + K);
+        std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+        std::vector<float> a_f32(static_cast<size_t>(M) * K), w_f32(static_cast<size_t>(N) * K), bias(N);
+        for (auto &v : a_f32) v = dist(rng);
+        for (auto &v : w_f32) v = dist(rng);
+        for (auto &v : bias) v = dist(rng);
+        std::vector<int8_t> aq(a_f32.size());
+        std::vector<float> as(static_cast<size_t>(M) * (K / 128));
+        neon::quantize_k128(a_f32.data(), M, K, aq.data(), as.data());
+        std::vector<uint8_t> q6_blocks;
+        std::vector<float> w_deq;
+        make_packed_q6(w_f32, N, K, q6_blocks, w_deq);
+        WeightQ6 W{q6_blocks.data(), bias.data(), N, K};
+        std::vector<float> c_ref(static_cast<size_t>(M) * N, 0.25f);
+        std::vector<float> c_q6(static_cast<size_t>(M) * N, 0.25f);
+        for (int m = 0; m < M; ++m) {
+            for (int n = 0; n < N; ++n) {
+                double acc_v = 0.0;
+                for (int k = 0; k < K; ++k) {
+                    float a_deq = static_cast<float>(aq[static_cast<size_t>(m) * K + k]) * as[m * (K / 128) + k / 128];
+                    acc_v += static_cast<double>(a_deq) * static_cast<double>(w_deq[static_cast<size_t>(n) * K + k]);
+                }
+                float res = static_cast<float>(acc_v) + bias[n];
+                if (acc) c_ref[static_cast<size_t>(m) * N + n] += res;
+                else c_ref[static_cast<size_t>(m) * N + n] = res;
+            }
+        }
+        neon::gemm_q6_8x128(aq.data(), as.data(), W, c_q6.data(), M, N, acc, &pool, 2);
+        float max_err = 0.0f;
+        for (size_t i = 0; i < c_ref.size(); ++i) max_err = std::max(max_err, std::fabs(c_ref[i] - c_q6[i]));
+        if (max_err > 1e-4f) {
+            std::fprintf(stderr, "FAIL gemm_q6 M=%d N=%d K=%d acc=%d max_err=%g\n", M, N, K, acc, max_err);
+            return 1;
+        }
+        if (M == 1 && !acc && N == 16384) {
+            int32_t ref_arg = static_cast<int32_t>(std::max_element(c_ref.begin(), c_ref.end()) - c_ref.begin());
+            int32_t q6_arg = neon::gemv_argmax_q6_8x128(aq.data(), as.data(), W, &pool, 2);
+            if (ref_arg != q6_arg) {
+                std::fprintf(stderr, "FAIL gemv_argmax_q6 ref=%d got=%d\n", ref_arg, q6_arg);
+                return 1;
+            }
+            // Verify dequant_row_q6_8x128 on both lo (r<4) and hi (r>=4) rows!
+            std::vector<float> row_out(K);
+            for (int r : {0, 3, 4, 7, 13764}) {
+                neon::dequant_row_q6_8x128(W, r, row_out.data());
+                float de = 0.0f;
+                for (int k = 0; k < K; ++k) de = std::max(de, std::fabs(row_out[k] - w_deq[static_cast<size_t>(r) * K + k]));
+                if (de > 1e-6f) {
+                    std::fprintf(stderr, "FAIL dequant_row_q6 row=%d err=%g\n", r, de);
+                    return 1;
+                }
+            }
+            std::printf("PASS gemv_argmax_q6 + dequant_row_q6\n");
+        }
+        std::printf("PASS gemm_q6 M=%d N=%5d K=%4d acc=%d max_err=%.2e\n", M, N, K, acc, max_err);
+    }
+
+    // Fused decoder Q6 gate+up+SwiGLU+quantize correctness check
+    {
+        std::mt19937 rng(4242);
+        std::uniform_real_distribution<float> dist(-1.5f, 1.5f);
+        int K = 1024, H = 3072;
+        std::vector<float> a_f32(K), w_f32(static_cast<size_t>(2 * H) * K), bias(2 * H);
+        for (auto &v : a_f32) v = dist(rng);
+        for (auto &v : w_f32) v = dist(rng);
+        for (auto &v : bias) v = dist(rng);
+        std::vector<int8_t> aq(K);
+        std::vector<float> as(K / 128);
+        neon::quantize_k128(a_f32.data(), 1, K, aq.data(), as.data());
+        std::vector<uint8_t> q6_blocks;
+        std::vector<float> w_deq;
+        make_packed_q6(w_f32, 2 * H, K, q6_blocks, w_deq);
+        WeightQ6 W{q6_blocks.data(), bias.data(), 2 * H, K};
+
+        std::vector<float> gu(2 * H);
+        neon::gemm_q6_8x128(aq.data(), as.data(), W, gu.data(), 1, 2 * H, false, &pool, 2);
+        std::vector<float> act_ref(H);
+        for (int i = 0; i < H; ++i) {
+            float g = gu[i];
+            act_ref[i] = (g / (1.0f + std::exp(-g))) * gu[H + i];
+        }
+        std::vector<int8_t> oq_ref(H), oq_fused(H);
+        std::vector<float> os_ref(H / 128), os_fused(H / 128);
+        neon::quantize_k128(act_ref.data(), 1, H, oq_ref.data(), os_ref.data());
+        neon::fused_dec_ffn_gu_swiglu_q6(aq.data(), as.data(), W, H, oq_fused.data(), os_fused.data(), &pool, 2);
+        float max_err = 0.0f;
+        for (int i = 0; i < H; ++i) {
+            float r = oq_ref[i] * os_ref[i / 128];
+            float f = oq_fused[i] * os_fused[i / 128];
+            max_err = std::max(max_err, std::fabs(r - f));
+        }
+        if (max_err > 1e-3f) {
+            std::fprintf(stderr, "FAIL fused_dec_ffn_gu_swiglu_q6 max_err=%g\n", max_err);
+            return 1;
+        }
+        std::printf("PASS fused_dec_ffn_gu_swiglu_q6 max_err=%.2e\n", max_err);
+    }
+
+    auto bench_q6_gemv = [&](const char *label, int N, int K, int iters, int mt) {
+        std::vector<float> w_f32(static_cast<size_t>(N) * K, 0.05f);
+        std::vector<uint8_t> q6_blocks;
+        std::vector<float> w_deq;
+        make_packed_q6(w_f32, N, K, q6_blocks, w_deq);
+        std::vector<int8_t> aq(K, 3);
+        std::vector<float> as(K / 128, 0.01f);
+        std::vector<float> c(N, 0.0f);
+        WeightQ6 W{q6_blocks.data(), nullptr, N, K};
+        for (int i = 0; i < 5; ++i) neon::gemm_q6_8x128(aq.data(), as.data(), W, c.data(), 1, N, false, &pool, mt);
+        auto t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < iters; ++i) neon::gemm_q6_8x128(aq.data(), as.data(), W, c.data(), 1, N, false, &pool, mt);
+        double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / iters;
+        double raw_bytes = static_cast<double>(q6_blocks.size());
+        double w8_eq_bytes = static_cast<double>(N) * K;
+        std::printf("  %-22s  N=%5d K=%4d  %6.3f ms  %5.2f GB/s (raw)  %5.2f GB/s (W8-eq)\n",
+                    label, N, K, ms, (raw_bytes / 1e9) / (ms / 1e3), (w8_eq_bytes / 1e9) / (ms / 1e3));
+    };
+
     // Microbenchmarks on actual Cohere Transcribe 2 Nano shapes (short + long + GEMV sweep)
     std::printf("\n--- Microbenchmarks (ARMv8.2-A NEON SDOT) ---\n");
     bench_fused_ffn(pool, "enc_ffn_fused_0.85s", 11, 2304, 768, 200);
@@ -328,17 +534,16 @@ int main() {
     bench_gemm(pool, "enc_ffn_gu_25s",      320, 4608,  768, 30);
     bench_fused_ffn(pool, "enc_ffn_fused_25s", 320, 2304, 768, 30);
     bench_gemm(pool, "dec_prefill_gu",        6, 6144, 1024, 100);
-    bench_gemv_variant(pool, "dec_gu_1x16_4T",    6144, 1024, 200, 4, false);
-    bench_gemv_variant(pool, "dec_gu_1x16_3T",    6144, 1024, 200, 3, false);
-    bench_gemv_variant(pool, "dec_gu_1x16_2T",    6144, 1024, 200, 2, false);
-    bench_gemv_variant(pool, "dec_gu_1x8_4T",     6144, 1024, 200, 4, true);
-    bench_gemv_variant(pool, "dec_gu_1x8_3T",     6144, 1024, 200, 3, true);
     bench_gemv_variant(pool, "dec_gu_1x8_2T",     6144, 1024, 200, 2, true);
-    bench_gemv_variant(pool, "dec_lmh_1x16_4T",  16384, 1024, 100, 4, false);
-    bench_gemv_variant(pool, "dec_lmh_1x16_3T",  16384, 1024, 100, 3, false);
-    bench_gemv_variant(pool, "dec_lmh_1x16_2T",  16384, 1024, 100, 2, false);
-    bench_gemv_variant(pool, "dec_lmh_1x8_4T",   16384, 1024, 100, 4, true);
-    bench_gemv_variant(pool, "dec_lmh_1x8_3T",   16384, 1024, 100, 3, true);
+    bench_q6_gemv("dec_gu_q6_1T",     6144, 1024, 200, 1);
+    bench_q6_gemv("dec_gu_q6_2T",     6144, 1024, 200, 2);
+    bench_q6_gemv("dec_gu_q6_4T",     6144, 1024, 200, 4);
+    bench_q6_gemv("dec_dn_q6_1T",     1024, 3072, 200, 1);
+    bench_q6_gemv("dec_dn_q6_2T",     1024, 3072, 200, 2);
+    bench_q6_gemv("dec_dn_q6_4T",     1024, 3072, 200, 4);
+    bench_q6_gemv("dec_lmh_q6_1T",   16384, 1024, 100, 1);
+    bench_q6_gemv("dec_lmh_q6_2T",   16384, 1024, 100, 2);
+    bench_q6_gemv("dec_lmh_q6_4T",   16384, 1024, 100, 4);
     bench_gemv_variant(pool, "dec_lmh_1x8_2T",   16384, 1024, 100, 2, true);
     return 0;
 }

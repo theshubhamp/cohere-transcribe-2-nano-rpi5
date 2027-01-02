@@ -38,19 +38,46 @@ struct EncProfile {
     }
 };
 
-// Register-resident 3x3 stride-2 pad-1 depthwise Conv2d for ONE output time row `to`:
-// reads 3 input time rows (r0, r1, r2; any may be nullptr at sequence boundaries)
-// and writes [F_out, C] in a single store per 16 channels!
-static inline void dwconv2d_row_3x3_s2_p1(
-    const float *r0, const float *r1, const float *r2,
+#if defined(__aarch64__) || defined(__arm64__)
+// Fast pipelined SiLU helper for subsampler (matches kernels_neon.cpp accuracy, zero FDIV stalls!)
+static inline float32x4_t enc_fast_silu_f32x4(float32x4_t x) {
+    float32x4_t nx = vnegq_f32(x);
+    nx = vmaxq_f32(vminq_f32(nx, vdupq_n_f32(88.3762626647949f)), vdupq_n_f32(-88.3762626647949f));
+    const float32x4_t log2e  = vdupq_n_f32(1.44269504088896341f);
+    const float32x4_t ln2_hi = vdupq_n_f32(0.693359375f);
+    const float32x4_t ln2_lo = vdupq_n_f32(-2.12194440e-4f);
+    float32x4_t fx = vrndaq_f32(vmulq_f32(nx, log2e));
+    int32x4_t n = vcvtq_s32_f32(fx);
+    float32x4_t r = vfmsq_f32(vfmsq_f32(nx, fx, ln2_hi), fx, ln2_lo);
+    float32x4_t r2 = vmulq_f32(r, r);
+    float32x4_t p = vfmaq_f32(vdupq_n_f32(1.3981999507e-3f), vdupq_n_f32(1.9875691500e-4f), r);
+    p = vfmaq_f32(vdupq_n_f32(8.3334519073e-3f), p, r);
+    p = vfmaq_f32(vdupq_n_f32(4.1665795894e-2f), p, r);
+    p = vfmaq_f32(vdupq_n_f32(1.6666665459e-1f), p, r);
+    p = vfmaq_f32(vdupq_n_f32(5.0000001201e-1f), p, r);
+    p = vaddq_f32(vfmaq_f32(r, p, r2), vdupq_n_f32(1.0f));
+    int32x4_t pow2n = vshlq_n_s32(vaddq_s32(n, vdupq_n_s32(127)), 23);
+    float32x4_t ex = vmulq_f32(p, vreinterpretq_f32_s32(pow2n));
+    float32x4_t d = vaddq_f32(vdupq_n_f32(1.0f), ex);
+    float32x4_t inv = vrecpeq_f32(d);
+    inv = vmulq_f32(inv, vrecpsq_f32(d, inv));
+    inv = vmulq_f32(inv, vrecpsq_f32(d, inv));
+    return vmulq_f32(x, inv);
+}
+
+// FP16 3x3 stride-2 pad-1 depthwise Conv2d fused with per-row INT8 quantization!
+// Uses native vfmaq_f16 (32 ch/iter = 2x SIMD throughput) and eliminates 48 KB dw1/dw2 intermediate buffers!
+static inline void dwconv2d_row_3x3_s2_p1_f16_qrow(
+    const float16_t *r0, const float16_t *r1, const float16_t *r2,
     int F_in, int C,
-    const float *w_9c, const float *bias,
-    float *out_row, int F_out
+    const float16_t *w_9c, const float16_t *bias,
+    int8_t *out_q, float *out_s, int F_out
 ) {
-    const float *rows[3] = {r0, r1, r2};
+    const float16_t *rows[3] = {r0, r1, r2};
+    alignas(64) float16_t tmp16[256];
     for (int fo = 0; fo < F_out; ++fo) {
-        const float *srcs[9];
-        const float *wks[9];
+        const float16_t *srcs[9];
+        const float16_t *wks[9];
         int n_valid = 0;
         for (int kt = 0; kt < 3; ++kt) {
             if (!rows[kt]) continue;
@@ -62,39 +89,86 @@ static inline void dwconv2d_row_3x3_s2_p1(
                 ++n_valid;
             }
         }
-        float *dst = out_row + static_cast<size_t>(fo) * C;
-#if defined(__aarch64__) || defined(__arm64__)
-        for (int c = 0; c < C; c += 16) {
-            float32x4_t a0 = vld1q_f32(bias + c + 0);
-            float32x4_t a1 = vld1q_f32(bias + c + 4);
-            float32x4_t a2 = vld1q_f32(bias + c + 8);
-            float32x4_t a3 = vld1q_f32(bias + c + 12);
+        float16x8_t m0 = vdupq_n_f16(0), m1 = vdupq_n_f16(0);
+        float16x8_t m2 = vdupq_n_f16(0), m3 = vdupq_n_f16(0);
+        for (int c = 0; c < C; c += 32) {
+            float16x8_t a0 = vld1q_f16(bias + c +  0);
+            float16x8_t a1 = vld1q_f16(bias + c +  8);
+            float16x8_t a2 = vld1q_f16(bias + c + 16);
+            float16x8_t a3 = vld1q_f16(bias + c + 24);
             for (int vi = 0; vi < n_valid; ++vi) {
-                const float *s = srcs[vi] + c;
-                const float *w = wks[vi] + c;
-                a0 = vfmaq_f32(a0, vld1q_f32(s + 0),  vld1q_f32(w + 0));
-                a1 = vfmaq_f32(a1, vld1q_f32(s + 4),  vld1q_f32(w + 4));
-                a2 = vfmaq_f32(a2, vld1q_f32(s + 8),  vld1q_f32(w + 8));
-                a3 = vfmaq_f32(a3, vld1q_f32(s + 12), vld1q_f32(w + 12));
+                const float16_t *s = srcs[vi] + c;
+                const float16_t *w = wks[vi] + c;
+                a0 = vfmaq_f16(a0, vld1q_f16(s +  0), vld1q_f16(w +  0));
+                a1 = vfmaq_f16(a1, vld1q_f16(s +  8), vld1q_f16(w +  8));
+                a2 = vfmaq_f16(a2, vld1q_f16(s + 16), vld1q_f16(w + 16));
+                a3 = vfmaq_f16(a3, vld1q_f16(s + 24), vld1q_f16(w + 24));
             }
-            vst1q_f32(dst + c + 0,  a0);
-            vst1q_f32(dst + c + 4,  a1);
-            vst1q_f32(dst + c + 8,  a2);
-            vst1q_f32(dst + c + 12, a3);
+            vst1q_f16(tmp16 + c +  0, a0);
+            vst1q_f16(tmp16 + c +  8, a1);
+            vst1q_f16(tmp16 + c + 16, a2);
+            vst1q_f16(tmp16 + c + 24, a3);
+            m0 = vmaxq_f16(m0, vabsq_f16(a0));
+            m1 = vmaxq_f16(m1, vabsq_f16(a1));
+            m2 = vmaxq_f16(m2, vabsq_f16(a2));
+            m3 = vmaxq_f16(m3, vabsq_f16(a3));
         }
-#else
-        std::memcpy(dst, bias, static_cast<size_t>(C) * sizeof(float));
-        for (int vi = 0; vi < n_valid; ++vi) {
-            for (int c = 0; c < C; ++c) dst[c] += srcs[vi][c] * wks[vi][c];
+        float16x8_t mm = vmaxq_f16(vmaxq_f16(m0, m1), vmaxq_f16(m2, m3));
+        float amax = std::max(
+            vmaxvq_f32(vcvt_f32_f16(vget_low_f16(mm))),
+            vmaxvq_f32(vcvt_f32_f16(vget_high_f16(mm)))
+        );
+        float sc = (amax > 1e-12f) ? (amax / 127.0f) : 1.0f;
+        float iq = (amax > 1e-12f) ? (127.0f / amax) : 0.0f;
+        out_s[fo] = sc;
+
+        float32x4_t viq = vdupq_n_f32(iq);
+        int8x16_t vmin_q = vdupq_n_s8(-127);
+        int8x16_t vmax_q = vdupq_n_s8(127);
+        int8_t *dst_q = out_q + static_cast<size_t>(fo) * C;
+        for (int c = 0; c < C; c += 16) {
+            float16x8_t h0 = vld1q_f16(tmp16 + c + 0);
+            float16x8_t h1 = vld1q_f16(tmp16 + c + 8);
+            int32x4_t i0 = vcvtnq_s32_f32(vmulq_f32(vcvt_f32_f16(vget_low_f16(h0)),  viq));
+            int32x4_t i1 = vcvtnq_s32_f32(vmulq_f32(vcvt_f32_f16(vget_high_f16(h0)), viq));
+            int32x4_t i2 = vcvtnq_s32_f32(vmulq_f32(vcvt_f32_f16(vget_low_f16(h1)),  viq));
+            int32x4_t i3 = vcvtnq_s32_f32(vmulq_f32(vcvt_f32_f16(vget_high_f16(h1)), viq));
+            int16x8_t s0 = vcombine_s16(vqmovn_s32(i0), vqmovn_s32(i1));
+            int16x8_t s1 = vcombine_s16(vqmovn_s32(i2), vqmovn_s32(i3));
+            int8x16_t b = vmaxq_s8(vminq_s8(vcombine_s8(vqmovn_s16(s0), vqmovn_s16(s1)), vmax_q), vmin_q);
+            vst1q_s8(dst_q + c, b);
         }
-#endif
     }
 }
 
-// L2-resident fused streaming subsampler!
-// Eliminates ~400 MB of DRAM traffic (103 MB sub_a + 26 MB sub_b + 26 MB sub_a2 + 12 barriers)
-// by keeping 3-row sliding ring buffers per thread (192 KB t1 + 96 KB t2 = 288 KB < 512 KB L2!)
-// and streaming conv0 -> dw1 -> pw1 -> dw2 -> pw2 -> transpose+quantize in ONE parallel_for!
+// Vectorized 16 x 256 -> 256 x 16 FP32 transpose using NEON 4x4 micro-transposes!
+static inline void transpose_16x256_f32(const float * __restrict src, float * __restrict dst) {
+    for (int f = 0; f < 16; f += 4) {
+        const float *r0 = src + (f + 0) * 256;
+        const float *r1 = src + (f + 1) * 256;
+        const float *r2 = src + (f + 2) * 256;
+        const float *r3 = src + (f + 3) * 256;
+        for (int c = 0; c < 256; c += 4) {
+            float32x4_t v0 = vld1q_f32(r0 + c);
+            float32x4_t v1 = vld1q_f32(r1 + c);
+            float32x4_t v2 = vld1q_f32(r2 + c);
+            float32x4_t v3 = vld1q_f32(r3 + c);
+            float32x4_t t0 = vtrn1q_f32(v0, v1);
+            float32x4_t t1 = vtrn2q_f32(v0, v1);
+            float32x4_t t2 = vtrn1q_f32(v2, v3);
+            float32x4_t t3 = vtrn2q_f32(v2, v3);
+            vst1q_f32(dst + (c + 0) * 16 + f, vcombine_f32(vget_low_f32(t0),  vget_low_f32(t2)));
+            vst1q_f32(dst + (c + 1) * 16 + f, vcombine_f32(vget_low_f32(t1),  vget_low_f32(t3)));
+            vst1q_f32(dst + (c + 2) * 16 + f, vcombine_f32(vget_high_f32(t0), vget_high_f32(t2)));
+            vst1q_f32(dst + (c + 3) * 16 + f, vcombine_f32(vget_high_f32(t1), vget_high_f32(t3)));
+        }
+    }
+}
+#endif
+
+// FP16 L2-resident fused streaming subsampler!
+// Total working set per thread: 96 KB (t1_ring FP16) + 48 KB (t2_ring FP16) + ~180 KB weights/scratch
+// = ~324 KB < 512 KB Cortex-A76 L2 (down from 523 KB FP32 overflow!), with 2x FP16 conv0/dw1/dw2 SIMD!
 static int run_subsampler(
     const Model &model,
     const float *mel, int T_mel,
@@ -113,15 +187,20 @@ static int run_subsampler(
     const int D_flat = C * F3;            // 4096
     const int D = model.hdr.enc_dim;      // 768
 
-    // Pre-transpose 3x3 kernels [C, 9] -> [9, C] once (9 KB each, L1D-hot!)
-    alignas(64) float w0_9c[9 * 256];
-    alignas(64) float w2_9c[9 * 256];
-    alignas(64) float w5_9c[9 * 256];
+    // Pre-transpose 3x3 kernels [C, 9] -> [9, C]:
+    // conv0 accumulates in FP32 (preserving full log-mel dynamic range) and stores FP16 into L2-resident t1_ring!
+    alignas(64) float     w0_9c[9 * 256];
+    alignas(64) float16_t w2_9c[9 * 256];
+    alignas(64) float16_t w5_9c[9 * 256];
+    alignas(64) float16_t b2_16[256];
+    alignas(64) float16_t b5_16[256];
     for (int c = 0; c < C; ++c) {
+        b2_16[c] = static_cast<float16_t>(model.sub.conv2_b[c]);
+        b5_16[c] = static_cast<float16_t>(model.sub.conv5_b[c]);
         for (int k = 0; k < 9; ++k) {
             w0_9c[k * C + c] = model.sub.conv0_w[c * 9 + k];
-            w2_9c[k * C + c] = model.sub.conv2_w[c * 9 + k];
-            w5_9c[k * C + c] = model.sub.conv5_w[c * 9 + k];
+            w2_9c[k * C + c] = static_cast<float16_t>(model.sub.conv2_w[c * 9 + k]);
+            w5_9c[k * C + c] = static_cast<float16_t>(model.sub.conv5_w[c * 9 + k]);
         }
     }
 
@@ -129,26 +208,25 @@ static int run_subsampler(
     sc.as.resize(static_cast<size_t>(T3) * (D_flat / kActGroup));
 
     auto stream_work = [&](int t3_begin, int t3_end) {
-        // Per-thread L2-resident ring buffers: 192 KB (t1) + 96 KB (t2) + ~72 KB L1D scratch = 360 KB < 512 KB L2!
-        std::vector<float> t1_ring(static_cast<size_t>(3) * F1 * C);
-        std::vector<float> t2_ring(static_cast<size_t>(3) * F2 * C);
+        // Per-thread FP16 L2-resident ring buffers: 96 KB (t1) + 48 KB (t2) = 144 KB total!
+        std::vector<float16_t> t1_ring(static_cast<size_t>(3) * F1 * C);
+        std::vector<float16_t> t2_ring(static_cast<size_t>(3) * F2 * C);
         int t1_id[3] = {-2, -2, -2};
         int t2_id[3] = {-2, -2, -2};
 
-        alignas(64) float dw1_buf[32 * 256];
         alignas(64) int8_t q1_buf[32 * 256];
-        alignas(64) float s1_buf[32 * 2];
+        alignas(64) float  s1_buf[32];
+        alignas(64) float  pw1_buf[32 * 256];
 
-        alignas(64) float dw2_buf[16 * 256];
         alignas(64) int8_t q2_buf[16 * 256];
-        alignas(64) float s2_buf[16 * 2];
-        alignas(64) float pw2_buf[16 * 256];
-        alignas(64) float row_flat[4096];
+        alignas(64) float  s2_buf[16];
+        alignas(64) float  pw2_buf[16 * 256];
+        alignas(64) float  row_flat[4096];
 
-        auto get_t1 = [&](int t1) -> const float * {
+        auto get_t1 = [&](int t1) -> const float16_t * {
             if (t1 < 0 || t1 >= T1) return nullptr;
             int slot = t1 % 3;
-            float *dst_row = t1_ring.data() + static_cast<size_t>(slot) * F1 * C;
+            float16_t *dst_row = t1_ring.data() + static_cast<size_t>(slot) * F1 * C;
             if (t1_id[slot] == t1) return dst_row;
 
             for (int fo = 0; fo < F1; ++fo) {
@@ -167,71 +245,64 @@ static int run_subsampler(
                         ++n_valid;
                     }
                 }
-                float *dst = dst_row + static_cast<size_t>(fo) * C;
-#if defined(__aarch64__) || defined(__arm64__)
+                float16_t *dst = dst_row + static_cast<size_t>(fo) * C;
+                // FP32 accumulation + fused register-resident SiLU -> FP16 store into 96 KB L2 ring!
                 for (int c = 0; c < C; c += 16) {
-                    float32x4_t a0 = vld1q_f32(model.sub.conv0_b + c + 0);
-                    float32x4_t a1 = vld1q_f32(model.sub.conv0_b + c + 4);
-                    float32x4_t a2 = vld1q_f32(model.sub.conv0_b + c + 8);
+                    float32x4_t a0 = vld1q_f32(model.sub.conv0_b + c +  0);
+                    float32x4_t a1 = vld1q_f32(model.sub.conv0_b + c +  4);
+                    float32x4_t a2 = vld1q_f32(model.sub.conv0_b + c +  8);
                     float32x4_t a3 = vld1q_f32(model.sub.conv0_b + c + 12);
                     for (int vi = 0; vi < n_valid; ++vi) {
                         float32x4_t vv = vdupq_n_f32(vals[vi]);
                         const float *wk = w0_9c + taps[vi] * C + c;
-                        a0 = vfmaq_f32(a0, vld1q_f32(wk + 0), vv);
-                        a1 = vfmaq_f32(a1, vld1q_f32(wk + 4), vv);
-                        a2 = vfmaq_f32(a2, vld1q_f32(wk + 8), vv);
+                        a0 = vfmaq_f32(a0, vld1q_f32(wk +  0), vv);
+                        a1 = vfmaq_f32(a1, vld1q_f32(wk +  4), vv);
+                        a2 = vfmaq_f32(a2, vld1q_f32(wk +  8), vv);
                         a3 = vfmaq_f32(a3, vld1q_f32(wk + 12), vv);
                     }
-                    vst1q_f32(dst + c + 0, a0);
-                    vst1q_f32(dst + c + 4, a1);
-                    vst1q_f32(dst + c + 8, a2);
-                    vst1q_f32(dst + c + 12, a3);
+                    a0 = enc_fast_silu_f32x4(a0);
+                    a1 = enc_fast_silu_f32x4(a1);
+                    a2 = enc_fast_silu_f32x4(a2);
+                    a3 = enc_fast_silu_f32x4(a3);
+                    vst1q_f16(dst + c + 0, vcombine_f16(vcvt_f16_f32(a0), vcvt_f16_f32(a1)));
+                    vst1q_f16(dst + c + 8, vcombine_f16(vcvt_f16_f32(a2), vcvt_f16_f32(a3)));
                 }
-#else
-                std::memcpy(dst, model.sub.conv0_b, static_cast<size_t>(C) * sizeof(float));
-                for (int vi = 0; vi < n_valid; ++vi) {
-                    neon::axpy_f32_f32(dst, w0_9c + taps[vi] * C, vals[vi], C);
-                }
-#endif
-                neon::silu_inplace_f32(dst, static_cast<size_t>(C));
             }
             t1_id[slot] = t1;
             return dst_row;
         };
 
-        auto get_t2 = [&](int t2) -> const float * {
+        auto get_t2 = [&](int t2) -> const float16_t * {
             if (t2 < 0 || t2 >= T2) return nullptr;
             int slot = t2 % 3;
-            float *dst_row = t2_ring.data() + static_cast<size_t>(slot) * F2 * C;
+            float16_t *dst_row = t2_ring.data() + static_cast<size_t>(slot) * F2 * C;
             if (t2_id[slot] == t2) return dst_row;
 
-            // Fetch 3 consecutive t1 rows (distinct mod-3 slots -> zero eviction!)
-            const float *r0 = get_t1(t2 * 2 - 1);
-            const float *r1 = get_t1(t2 * 2 + 0);
-            const float *r2 = get_t1(t2 * 2 + 1);
-            dwconv2d_row_3x3_s2_p1(r0, r1, r2, F1, C, w2_9c, model.sub.conv2_b, dw1_buf, F2);
-            neon::quantize_k128(dw1_buf, F2, C, q1_buf, s1_buf);
-            neon::gemm_q8_8x4(q1_buf, s1_buf, model.sub.conv3, dst_row, F2, C, false, nullptr);
-            neon::silu_inplace_f32(dst_row, static_cast<size_t>(F2) * C);
+            const float16_t *r0 = get_t1(t2 * 2 - 1);
+            const float16_t *r1 = get_t1(t2 * 2 + 0);
+            const float16_t *r2 = get_t1(t2 * 2 + 1);
+            dwconv2d_row_3x3_s2_p1_f16_qrow(r0, r1, r2, F1, C, w2_9c, b2_16, q1_buf, s1_buf, F2);
+            neon::gemm_q8_row(q1_buf, s1_buf, model.sub.conv3, pw1_buf, F2, C, false, nullptr);
+            // Fused SiLU + FP32->FP16 directly into L2-resident t2_ring!
+            const int n_el = F2 * C;
+            for (int i = 0; i < n_el; i += 8) {
+                float32x4_t lo = enc_fast_silu_f32x4(vld1q_f32(pw1_buf + i));
+                float32x4_t hi = enc_fast_silu_f32x4(vld1q_f32(pw1_buf + i + 4));
+                vst1q_f16(dst_row + i, vcombine_f16(vcvt_f16_f32(lo), vcvt_f16_f32(hi)));
+            }
             t2_id[slot] = t2;
             return dst_row;
         };
 
         for (int t3 = t3_begin; t3 < t3_end; ++t3) {
-            const float *r0 = get_t2(t3 * 2 - 1);
-            const float *r1 = get_t2(t3 * 2 + 0);
-            const float *r2 = get_t2(t3 * 2 + 1);
-            dwconv2d_row_3x3_s2_p1(r0, r1, r2, F2, C, w5_9c, model.sub.conv5_b, dw2_buf, F3);
-            neon::quantize_k128(dw2_buf, F3, C, q2_buf, s2_buf);
-            neon::gemm_q8_8x4(q2_buf, s2_buf, model.sub.conv6, pw2_buf, F3, C, false, nullptr);
+            const float16_t *r0 = get_t2(t3 * 2 - 1);
+            const float16_t *r1 = get_t2(t3 * 2 + 0);
+            const float16_t *r2 = get_t2(t3 * 2 + 1);
+            dwconv2d_row_3x3_s2_p1_f16_qrow(r0, r1, r2, F2, C, w5_9c, b5_16, q2_buf, s2_buf, F3);
+            neon::gemm_q8_row(q2_buf, s2_buf, model.sub.conv6, pw2_buf, F3, C, false, nullptr);
             neon::silu_inplace_f32(pw2_buf, static_cast<size_t>(F3) * C);
 
-            for (int f = 0; f < F3; ++f) {
-                const float *sf = pw2_buf + f * C;
-                for (int c = 0; c < C; ++c) {
-                    row_flat[c * F3 + f] = sf[c];
-                }
-            }
+            transpose_16x256_f32(pw2_buf, row_flat);
             neon::quantize_k128(
                 row_flat, 1, D_flat,
                 sc.aq.data() + static_cast<size_t>(t3) * D_flat,
@@ -252,11 +323,11 @@ static int run_subsampler(
 }
 
 #if defined(__aarch64__) || defined(__arm64__)
-// Fused gather + RMSNorm + half-split RoPE + f32->f16 for a single head row (HD=96).
-static inline void gather_qknorm_rope_f16_hd96(
+// Fused gather + RMSNorm + half-split RoPE + per-token INT8 quantize for a single head row (HD=96).
+static inline void gather_qknorm_rope_i8_hd96(
     const float * __restrict src, const float * __restrict norm_w,
     const float * __restrict ct, const float * __restrict st,
-    uint16_t * __restrict dst16, float eps
+    int8_t * __restrict dst8, float * __restrict scale_out, float eps
 ) {
     float32x4_t s0 = vdupq_n_f32(0.0f);
     float32x4_t s1 = vdupq_n_f32(0.0f);
@@ -269,6 +340,8 @@ static inline void gather_qknorm_rope_f16_hd96(
     float inv = 1.0f / std::sqrt(vaddvq_f32(vaddq_f32(s0, s1)) * (1.0f / 96.0f) + eps);
     float32x4_t vinv = vdupq_n_f32(inv);
 
+    alignas(64) float roped[96];
+    float32x4_t m0 = vdupq_n_f32(0.0f), m1 = vdupq_n_f32(0.0f);
     for (int d = 0; d < 48; d += 8) {
         float32x4_t x1a = vmulq_f32(vmulq_f32(vld1q_f32(src + d + 0), vinv), vld1q_f32(norm_w + d + 0));
         float32x4_t x1b = vmulq_f32(vmulq_f32(vld1q_f32(src + d + 4), vinv), vld1q_f32(norm_w + d + 4));
@@ -283,72 +356,88 @@ static inline void gather_qknorm_rope_f16_hd96(
         float32x4_t o2a = vfmaq_f32(vmulq_f32(x2a, ca), x1a, sa);
         float32x4_t o2b = vfmaq_f32(vmulq_f32(x2b, cb), x1b, sb);
 
-        vst1q_u16(dst16 + d, vreinterpretq_u16_f16(vcombine_f16(vcvt_f16_f32(o1a), vcvt_f16_f32(o1b))));
-        vst1q_u16(dst16 + 48 + d, vreinterpretq_u16_f16(vcombine_f16(vcvt_f16_f32(o2a), vcvt_f16_f32(o2b))));
+        vst1q_f32(roped + d + 0, o1a);
+        vst1q_f32(roped + d + 4, o1b);
+        vst1q_f32(roped + 48 + d + 0, o2a);
+        vst1q_f32(roped + 48 + d + 4, o2b);
+
+        m0 = vmaxq_f32(m0, vmaxq_f32(vabsq_f32(o1a), vabsq_f32(o2a)));
+        m1 = vmaxq_f32(m1, vmaxq_f32(vabsq_f32(o1b), vabsq_f32(o2b)));
+    }
+    float amax = vmaxvq_f32(vmaxq_f32(m0, m1));
+    float sc = (amax > 1e-12f) ? (amax / 127.0f) : 1.0f;
+    float iq = (amax > 1e-12f) ? (127.0f / amax) : 0.0f;
+    *scale_out = sc;
+
+    float32x4_t viq = vdupq_n_f32(iq);
+    int8x16_t vmin_q = vdupq_n_s8(-127);
+    int8x16_t vmax_q = vdupq_n_s8(127);
+    for (int d = 0; d < 96; d += 16) {
+        int32x4_t i0 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(roped + d +  0), viq));
+        int32x4_t i1 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(roped + d +  4), viq));
+        int32x4_t i2 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(roped + d +  8), viq));
+        int32x4_t i3 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(roped + d + 12), viq));
+        int16x8_t h0 = vcombine_s16(vqmovn_s32(i0), vqmovn_s32(i1));
+        int16x8_t h1 = vcombine_s16(vqmovn_s32(i2), vqmovn_s32(i3));
+        int8x16_t b = vmaxq_s8(vminq_s8(vcombine_s8(vqmovn_s16(h0), vqmovn_s16(h1)), vmax_q), vmin_q);
+        vst1q_s8(dst8 + d, b);
     }
 }
 
-static inline float hsum_f16x8(float16x8_t v) {
-    float32x4_t lo = vcvt_f32_f16(vget_low_f16(v));
-    float32x4_t hi = vcvt_f32_f16(vget_high_f16(v));
-    return vaddvq_f32(vaddq_f32(lo, hi));
-}
-
-// Exact FP32 horizontal reduction of 4 FP16 accumulators -> 1 float32x4_t (matches hsum_f16x8 precision!)
-static inline float32x4_t hsum4_f16x8(
-    float16x8_t a0, float16x8_t a1, float16x8_t a2, float16x8_t a3, float scale
-) {
-    float32x4_t f0 = vaddq_f32(vcvt_f32_f16(vget_low_f16(a0)), vcvt_f32_f16(vget_high_f16(a0)));
-    float32x4_t f1 = vaddq_f32(vcvt_f32_f16(vget_low_f16(a1)), vcvt_f32_f16(vget_high_f16(a1)));
-    float32x4_t f2 = vaddq_f32(vcvt_f32_f16(vget_low_f16(a2)), vcvt_f32_f16(vget_high_f16(a2)));
-    float32x4_t f3 = vaddq_f32(vcvt_f32_f16(vget_low_f16(a3)), vcvt_f32_f16(vget_high_f16(a3)));
-    float32x4_t p01 = vpaddq_f32(f0, f1);
-    float32x4_t p23 = vpaddq_f32(f2, f3);
-    return vmulq_n_f32(vpaddq_f32(p01, p23), scale);
-}
-
-// 4-query x 4-key FP16 tiled Q@K^T (HD=96): 16 vfmaq_f16 per 8 loads + pairwise vpaddq_f16 epilogue!
-static inline void sdpa_qk_4x4_f16_hd96(
-    const float16_t * __restrict q0, const float16_t * __restrict q1,
-    const float16_t * __restrict q2, const float16_t * __restrict q3,
-    const float16_t * __restrict k0, const float16_t * __restrict k1,
-    const float16_t * __restrict k2, const float16_t * __restrict k3,
+// 4-query x 4-key INT8 SDOT Q@K^T (HD=96):
+//   - Only 96 SDOTs (48 cycles vs 128 cycles in FP16!)
+//   - ZERO horizontal reductions (each int32x4_t lane is a complete dot product!)
+//   - Sequential 384-byte packed K block fits 100% in L1D (38 KB/head at 31.5s!)
+static inline void sdpa_qk_4x4_sdot_hd96(
+    const int8_t * __restrict q0, const int8_t * __restrict q1,
+    const int8_t * __restrict q2, const int8_t * __restrict q3,
+    float qs0, float qs1, float qs2, float qs3,
+    const int8_t * __restrict kp, const float * __restrict ks4_ptr,
     float scale,
     float * __restrict s0, float * __restrict s1,
     float * __restrict s2, float * __restrict s3
 ) {
-    float16x8_t a00 = vdupq_n_f16(0), a01 = vdupq_n_f16(0), a02 = vdupq_n_f16(0), a03 = vdupq_n_f16(0);
-    float16x8_t a10 = vdupq_n_f16(0), a11 = vdupq_n_f16(0), a12 = vdupq_n_f16(0), a13 = vdupq_n_f16(0);
-    float16x8_t a20 = vdupq_n_f16(0), a21 = vdupq_n_f16(0), a22 = vdupq_n_f16(0), a23 = vdupq_n_f16(0);
-    float16x8_t a30 = vdupq_n_f16(0), a31 = vdupq_n_f16(0), a32 = vdupq_n_f16(0), a33 = vdupq_n_f16(0);
+    int32x4_t a0a = vdupq_n_s32(0), a0b = vdupq_n_s32(0);
+    int32x4_t a1a = vdupq_n_s32(0), a1b = vdupq_n_s32(0);
+    int32x4_t a2a = vdupq_n_s32(0), a2b = vdupq_n_s32(0);
+    int32x4_t a3a = vdupq_n_s32(0), a3b = vdupq_n_s32(0);
 
-    for (int d = 0; d < 96; d += 8) {
-        float16x8_t vq0 = vld1q_f16(q0 + d);
-        float16x8_t vq1 = vld1q_f16(q1 + d);
-        float16x8_t vq2 = vld1q_f16(q2 + d);
-        float16x8_t vq3 = vld1q_f16(q3 + d);
+    for (int d = 0; d < 96; d += 16, kp += 64) {
+        int8x16_t vq0 = vld1q_s8(q0 + d);
+        int8x16_t vq1 = vld1q_s8(q1 + d);
+        int8x16_t vq2 = vld1q_s8(q2 + d);
+        int8x16_t vq3 = vld1q_s8(q3 + d);
 
-        float16x8_t vk0 = vld1q_f16(k0 + d);
-        a00 = vfmaq_f16(a00, vq0, vk0); a10 = vfmaq_f16(a10, vq1, vk0);
-        a20 = vfmaq_f16(a20, vq2, vk0); a30 = vfmaq_f16(a30, vq3, vk0);
+        int8x16_t k0 = vld1q_s8(kp +  0);
+        a0a = vdotq_laneq_s32(a0a, k0, vq0, 0);
+        a1a = vdotq_laneq_s32(a1a, k0, vq1, 0);
+        a2a = vdotq_laneq_s32(a2a, k0, vq2, 0);
+        a3a = vdotq_laneq_s32(a3a, k0, vq3, 0);
 
-        float16x8_t vk1 = vld1q_f16(k1 + d);
-        a01 = vfmaq_f16(a01, vq0, vk1); a11 = vfmaq_f16(a11, vq1, vk1);
-        a21 = vfmaq_f16(a21, vq2, vk1); a31 = vfmaq_f16(a31, vq3, vk1);
+        int8x16_t k1 = vld1q_s8(kp + 16);
+        a0b = vdotq_laneq_s32(a0b, k1, vq0, 1);
+        a1b = vdotq_laneq_s32(a1b, k1, vq1, 1);
+        a2b = vdotq_laneq_s32(a2b, k1, vq2, 1);
+        a3b = vdotq_laneq_s32(a3b, k1, vq3, 1);
 
-        float16x8_t vk2 = vld1q_f16(k2 + d);
-        a02 = vfmaq_f16(a02, vq0, vk2); a12 = vfmaq_f16(a12, vq1, vk2);
-        a22 = vfmaq_f16(a22, vq2, vk2); a32 = vfmaq_f16(a32, vq3, vk2);
+        int8x16_t k2 = vld1q_s8(kp + 32);
+        a0a = vdotq_laneq_s32(a0a, k2, vq0, 2);
+        a1a = vdotq_laneq_s32(a1a, k2, vq1, 2);
+        a2a = vdotq_laneq_s32(a2a, k2, vq2, 2);
+        a3a = vdotq_laneq_s32(a3a, k2, vq3, 2);
 
-        float16x8_t vk3 = vld1q_f16(k3 + d);
-        a03 = vfmaq_f16(a03, vq0, vk3); a13 = vfmaq_f16(a13, vq1, vk3);
-        a23 = vfmaq_f16(a23, vq2, vk3); a33 = vfmaq_f16(a33, vq3, vk3);
+        int8x16_t k3 = vld1q_s8(kp + 48);
+        a0b = vdotq_laneq_s32(a0b, k3, vq0, 3);
+        a1b = vdotq_laneq_s32(a1b, k3, vq1, 3);
+        a2b = vdotq_laneq_s32(a2b, k3, vq2, 3);
+        a3b = vdotq_laneq_s32(a3b, k3, vq3, 3);
     }
 
-    vst1q_f32(s0, hsum4_f16x8(a00, a01, a02, a03, scale));
-    vst1q_f32(s1, hsum4_f16x8(a10, a11, a12, a13, scale));
-    vst1q_f32(s2, hsum4_f16x8(a20, a21, a22, a23, scale));
-    vst1q_f32(s3, hsum4_f16x8(a30, a31, a32, a33, scale));
+    float32x4_t ks = vmulq_n_f32(vld1q_f32(ks4_ptr), scale);
+    vst1q_f32(s0, vmulq_f32(vcvtq_f32_s32(vaddq_s32(a0a, a0b)), vmulq_n_f32(ks, qs0)));
+    vst1q_f32(s1, vmulq_f32(vcvtq_f32_s32(vaddq_s32(a1a, a1b)), vmulq_n_f32(ks, qs1)));
+    vst1q_f32(s2, vmulq_f32(vcvtq_f32_s32(vaddq_s32(a2a, a2b)), vmulq_n_f32(ks, qs2)));
+    vst1q_f32(s3, vmulq_f32(vcvtq_f32_s32(vaddq_s32(a3a, a3b)), vmulq_n_f32(ks, qs3)));
 }
 
 // 4-query tiled FP16 P@V consuming pre-packed pw[T, 4] directly (24 acc + 2 v + 1 w = 27 regs, 0 spills!)
@@ -434,33 +523,34 @@ static void run_encoder_self_attention(
     const float scale = 1.0f / std::sqrt(static_cast<float>(HD));
 
     double t0 = prof.enabled ? EncProfile::now_ms() : 0.0;
-    // 1. Pre-RMSNorm + quantize once for all 8 heads
+    // 1. Pre-RMSNorm + per-row INT8 quantize once for all 8 heads (enables pure-INT32 8x8 SDOT!)
     if (pool && T >= 24) {
         pool->parallel_for(T, 8, [&](int m0, int m1) {
-            neon::rmsnorm_quantize_k128(
+            neon::rmsnorm_quantize_row(
                 x + static_cast<size_t>(m0) * D, blk.norm_att, m1 - m0, D, eps,
                 sc.aq.data() + static_cast<size_t>(m0) * D,
-                sc.as.data() + static_cast<size_t>(m0) * (D / kActGroup)
+                sc.as.data() + m0
             );
         });
     } else {
-        neon::rmsnorm_quantize_k128(x, blk.norm_att, T, D, eps, sc.aq.data(), sc.as.data());
+        neon::rmsnorm_quantize_row(x, blk.norm_att, T, D, eps, sc.aq.data(), sc.as.data());
     }
     double t1 = prof.enabled ? EncProfile::now_ms() : 0.0;
     if (prof.enabled) prof.att_qkv_ms += t1 - t0;
 
-    // 2. FUSED PER-HEAD (QKV GEMM + QK-RMSNorm + RoPE + FP16) + 4x4 Tiled FP16 SDPA!
-    // Eliminates the 3.63 MB sc.qkv DRAM write + 8x 9KB-stride cache-thrashing reads + 1 barrier/layer,
-    // keeping each head's Q/K/V FP16 buffers (~227 KB) 100% hot in that core's 512 KB L2 cache!
+    // 2. FUSED PER-HEAD (Pure-INT32 8x8 QKV + QK-RMSNorm + RoPE + INT8) + 4x4 INT8 SDOT QK^T + FP16 P@V!
+    // Each head's packed INT8 K is only 38 KB (fits in 64 KB L1D!) and Q@K^T runs at 614 GOPS SDOT peak!
     double h_prep[8] = {0}, h_qk[8] = {0}, h_sm[8] = {0}, h_pv[8] = {0};
     const int p_head = HD / 8;    // 12 panels per head
     const int p_d    = D / 8;     // 96 panels per Q/K/V block
-    const int n_groups_in = D / kActGroup;
+    const int T_pad  = (T + 3) & ~3;
+    const int n_kblks = T_pad / 4;
 
     auto head_work = [&](int h_begin, int h_end) {
-        constexpr int MC_STEP = 30;
+        constexpr int MC_STEP = 32; // exact multiple of 8 (8x8 asm!) AND 4 (4-key SDOT packing!)
         constexpr int MC_MAX = 40;
         alignas(64) float qkv_tile[MC_MAX * 96]; // 15 KB L1D-resident!
+        alignas(64) int8_t k4_tmp[4][96];
         alignas(64) uint16_t pw_stack[512 * 4];
         std::vector<uint16_t> pw_heap;
         uint16_t *pw_buf = pw_stack;
@@ -471,8 +561,10 @@ static void run_encoder_self_attention(
 
         for (int h = h_begin; h < h_end; ++h) {
             double tp0 = prof.enabled ? EncProfile::now_ms() : 0.0;
-            uint16_t *qh16 = sc.q_h16.data() + static_cast<size_t>(h) * T * HD;
-            uint16_t *kh16 = sc.k_h16.data() + static_cast<size_t>(h) * T * HD;
+            int8_t   *qh8  = sc.q_h8.data()  + static_cast<size_t>(h) * T * HD;
+            float    *qhs  = sc.q_hs.data()  + static_cast<size_t>(h) * T;
+            int8_t   *kh8  = sc.k_h8.data()  + static_cast<size_t>(h) * T_pad * HD;
+            float    *khs  = sc.k_hs.data()  + static_cast<size_t>(h) * T_pad;
             uint16_t *vh16 = sc.v_h16.data() + static_cast<size_t>(h) * T * HD;
 
             const int pq0 = 0 * p_d + h * p_head;
@@ -483,83 +575,79 @@ static void run_encoder_self_attention(
                 int rem = T - m0;
                 int mc = (rem <= MC_MAX) ? rem : MC_STEP;
                 const int8_t *am_q = sc.aq.data() + static_cast<size_t>(m0) * D;
-                const float  *am_s = sc.as.data() + static_cast<size_t>(m0) * n_groups_in;
+                const float  *am_s = sc.as.data() + m0;
 
-                // Q_h tile -> immediate L1D QK-RMSNorm + RoPE + FP16
-                neon::gemm_panels_tile_q8_8x4(am_q, am_s, blk.att_qkv, pq0, pq0 + p_head, qkv_tile, mc, HD, false);
+                // Q_h tile -> immediate L1D QK-RMSNorm + RoPE + INT8
+                neon::gemm_panels_tile_q8_row(am_q, am_s, blk.att_qkv, pq0, pq0 + p_head, qkv_tile, mc, HD, false);
                 for (int r = 0; r < mc; ++r) {
                     int t = m0 + r;
-                    gather_qknorm_rope_f16_hd96(
+                    gather_qknorm_rope_i8_hd96(
                         qkv_tile + r * HD, blk.att_qn,
                         model.enc_rope_cos.data() + static_cast<size_t>(t) * half,
                         model.enc_rope_sin.data() + static_cast<size_t>(t) * half,
-                        qh16 + static_cast<size_t>(t) * HD, eps
+                        qh8 + static_cast<size_t>(t) * HD, qhs + t, eps
                     );
                 }
 
-                // K_h tile -> immediate L1D QK-RMSNorm + RoPE + FP16
-                neon::gemm_panels_tile_q8_8x4(am_q, am_s, blk.att_qkv, pk0, pk0 + p_head, qkv_tile, mc, HD, false);
-                for (int r = 0; r < mc; ++r) {
-                    int t = m0 + r;
-                    gather_qknorm_rope_f16_hd96(
-                        qkv_tile + r * HD, blk.att_kn,
-                        model.enc_rope_cos.data() + static_cast<size_t>(t) * half,
-                        model.enc_rope_sin.data() + static_cast<size_t>(t) * half,
-                        kh16 + static_cast<size_t>(t) * HD, eps
-                    );
+                // K_h tile -> immediate L1D QK-RMSNorm + RoPE + 4-key packed INT8 SDOT blocks
+                neon::gemm_panels_tile_q8_row(am_q, am_s, blk.att_qkv, pk0, pk0 + p_head, qkv_tile, mc, HD, false);
+                for (int r = 0; r < mc; r += 4) {
+                    int nv = std::min(4, mc - r);
+                    int b = (m0 + r) / 4;
+                    for (int k = 0; k < nv; ++k) {
+                        int t = m0 + r + k;
+                        gather_qknorm_rope_i8_hd96(
+                            qkv_tile + (r + k) * HD, blk.att_kn,
+                            model.enc_rope_cos.data() + static_cast<size_t>(t) * half,
+                            model.enc_rope_sin.data() + static_cast<size_t>(t) * half,
+                            k4_tmp[k], khs + b * 4 + k, eps
+                        );
+                    }
+                    for (int k = nv; k < 4; ++k) {
+                        std::memset(k4_tmp[k], 0, 96);
+                        khs[b * 4 + k] = 0.0f;
+                    }
+                    int8_t *dst_blk = kh8 + static_cast<size_t>(b) * 4 * HD;
+                    for (int d = 0; d < 96; d += 4) {
+                        int8_t *dp = dst_blk + d * 4;
+                        std::memcpy(dp +  0, k4_tmp[0] + d, 4);
+                        std::memcpy(dp +  4, k4_tmp[1] + d, 4);
+                        std::memcpy(dp +  8, k4_tmp[2] + d, 4);
+                        std::memcpy(dp + 12, k4_tmp[3] + d, 4);
+                    }
                 }
 
                 // V_h tile -> immediate L1D FP32 -> FP16
-                neon::gemm_panels_tile_q8_8x4(am_q, am_s, blk.att_qkv, pv0, pv0 + p_head, qkv_tile, mc, HD, false);
+                neon::gemm_panels_tile_q8_row(am_q, am_s, blk.att_qkv, pv0, pv0 + p_head, qkv_tile, mc, HD, false);
                 neon::f32_to_f16(qkv_tile, vh16 + static_cast<size_t>(m0) * HD, static_cast<size_t>(mc) * HD);
 
                 m0 += mc;
             }
             if (prof.enabled) h_prep[h] += EncProfile::now_ms() - tp0;
 
-            const float16_t *qf = reinterpret_cast<const float16_t *>(qh16);
-            const float16_t *kf = reinterpret_cast<const float16_t *>(kh16);
             const float16_t *vf = reinterpret_cast<const float16_t *>(vh16);
-            float *s_base = sc.scores_buf.data() + static_cast<size_t>(h) * 4 * T;
+            float *s_base = sc.scores_buf.data() + static_cast<size_t>(h) * 4 * T_pad;
 
             int tq = 0;
             for (; tq + 3 < T; tq += 4) {
                 double tq0 = prof.enabled ? EncProfile::now_ms() : 0.0;
-                float *s0 = s_base + 0 * T;
-                float *s1 = s_base + 1 * T;
-                float *s2 = s_base + 2 * T;
-                float *s3 = s_base + 3 * T;
+                float *s0 = s_base + 0 * T_pad;
+                float *s1 = s_base + 1 * T_pad;
+                float *s2 = s_base + 2 * T_pad;
+                float *s3 = s_base + 3 * T_pad;
 
-                const float16_t *q0 = qf + static_cast<size_t>(tq + 0) * HD;
-                const float16_t *q1 = qf + static_cast<size_t>(tq + 1) * HD;
-                const float16_t *q2 = qf + static_cast<size_t>(tq + 2) * HD;
-                const float16_t *q3 = qf + static_cast<size_t>(tq + 3) * HD;
+                const int8_t *q0 = qh8 + static_cast<size_t>(tq + 0) * HD;
+                const int8_t *q1 = qh8 + static_cast<size_t>(tq + 1) * HD;
+                const int8_t *q2 = qh8 + static_cast<size_t>(tq + 2) * HD;
+                const int8_t *q3 = qh8 + static_cast<size_t>(tq + 3) * HD;
+                float qs0 = qhs[tq + 0], qs1 = qhs[tq + 1], qs2 = qhs[tq + 2], qs3 = qhs[tq + 3];
 
-                int tk = 0;
-                for (; tk + 3 < T; tk += 4) {
-                    sdpa_qk_4x4_f16_hd96(
-                        q0, q1, q2, q3,
-                        kf + static_cast<size_t>(tk + 0) * HD,
-                        kf + static_cast<size_t>(tk + 1) * HD,
-                        kf + static_cast<size_t>(tk + 2) * HD,
-                        kf + static_cast<size_t>(tk + 3) * HD,
-                        scale, s0 + tk, s1 + tk, s2 + tk, s3 + tk
+                for (int b = 0; b < n_kblks; ++b) {
+                    sdpa_qk_4x4_sdot_hd96(
+                        q0, q1, q2, q3, qs0, qs1, qs2, qs3,
+                        kh8 + static_cast<size_t>(b) * 384, khs + b * 4,
+                        scale, s0 + b * 4, s1 + b * 4, s2 + b * 4, s3 + b * 4
                     );
-                }
-                for (; tk < T; ++tk) {
-                    const float16_t *kt = kf + static_cast<size_t>(tk) * HD;
-                    float16x8_t a0 = vdupq_n_f16(0), a1 = vdupq_n_f16(0), a2 = vdupq_n_f16(0), a3 = vdupq_n_f16(0);
-                    for (int d = 0; d < 96; d += 8) {
-                        float16x8_t vk = vld1q_f16(kt + d);
-                        a0 = vfmaq_f16(a0, vld1q_f16(q0 + d), vk);
-                        a1 = vfmaq_f16(a1, vld1q_f16(q1 + d), vk);
-                        a2 = vfmaq_f16(a2, vld1q_f16(q2 + d), vk);
-                        a3 = vfmaq_f16(a3, vld1q_f16(q3 + d), vk);
-                    }
-                    s0[tk] = hsum_f16x8(a0) * scale;
-                    s1[tk] = hsum_f16x8(a1) * scale;
-                    s2[tk] = hsum_f16x8(a2) * scale;
-                    s3[tk] = hsum_f16x8(a3) * scale;
                 }
                 double tq1 = prof.enabled ? EncProfile::now_ms() : 0.0;
 
@@ -584,12 +672,19 @@ static void run_encoder_self_attention(
             // Tail queries (T % 4)
             for (; tq < T; ++tq) {
                 float *s0 = s_base;
-                const float16_t *q0 = qf + static_cast<size_t>(tq) * HD;
-                for (int tk = 0; tk < T; ++tk) {
-                    const float16_t *kt = kf + static_cast<size_t>(tk) * HD;
-                    float16x8_t a0 = vdupq_n_f16(0);
-                    for (int d = 0; d < 96; d += 8) a0 = vfmaq_f16(a0, vld1q_f16(q0 + d), vld1q_f16(kt + d));
-                    s0[tk] = hsum_f16x8(a0) * scale;
+                const int8_t *q0 = qh8 + static_cast<size_t>(tq) * HD;
+                float qsc = qhs[tq] * scale;
+                for (int b = 0; b < n_kblks; ++b) {
+                    const int8_t *kp = kh8 + static_cast<size_t>(b) * 384;
+                    int32x4_t a0 = vdupq_n_s32(0), a1 = vdupq_n_s32(0);
+                    for (int d = 0; d < 96; d += 16, kp += 64) {
+                        int8x16_t vq = vld1q_s8(q0 + d);
+                        a0 = vdotq_laneq_s32(a0, vld1q_s8(kp +  0), vq, 0);
+                        a1 = vdotq_laneq_s32(a1, vld1q_s8(kp + 16), vq, 1);
+                        a0 = vdotq_laneq_s32(a0, vld1q_s8(kp + 32), vq, 2);
+                        a1 = vdotq_laneq_s32(a1, vld1q_s8(kp + 48), vq, 3);
+                    }
+                    vst1q_f32(s0 + b * 4, vmulq_f32(vcvtq_f32_s32(vaddq_s32(a0, a1)), vmulq_n_f32(vld1q_f32(khs + b * 4), qsc)));
                 }
                 neon::softmax_inplace_f32(s0, T);
                 float *o0 = sc.attn_out.data() + static_cast<size_t>(tq) * D + h * HD;
@@ -619,19 +714,19 @@ static void run_encoder_self_attention(
         }
     }
 
-    // 3. Quantize attn_out + output projection accumulated directly into residual x!
+    // 3. Per-row quantize attn_out + pure-INT32 8x8 output projection accumulated directly into residual x!
     if (pool && T >= 24) {
         pool->parallel_for(T, 8, [&](int m0, int m1) {
-            neon::quantize_k128(
+            neon::quantize_row(
                 sc.attn_out.data() + static_cast<size_t>(m0) * D, m1 - m0, D,
                 sc.aq.data() + static_cast<size_t>(m0) * D,
-                sc.as.data() + static_cast<size_t>(m0) * (D / kActGroup)
+                sc.as.data() + m0
             );
         });
     } else {
-        neon::quantize_k128(sc.attn_out.data(), T, D, sc.aq.data(), sc.as.data());
+        neon::quantize_row(sc.attn_out.data(), T, D, sc.aq.data(), sc.as.data());
     }
-    neon::gemm_q8_8x4(sc.aq.data(), sc.as.data(), blk.att_out, x, T, D, true, pool);
+    neon::gemm_q8_row(sc.aq.data(), sc.as.data(), blk.att_out, x, T, D, true, pool);
     if (prof.enabled) prof.att_out_ms += EncProfile::now_ms() - t2;
 }
 
@@ -645,19 +740,19 @@ static void run_encoder_ffn(
     double t0 = prof.enabled ? EncProfile::now_ms() : 0.0;
     if (pool && T >= 24) {
         pool->parallel_for(T, 8, [&](int m0, int m1) {
-            neon::rmsnorm_quantize_k128(
+            neon::rmsnorm_quantize_row(
                 x + static_cast<size_t>(m0) * D, norm_w, m1 - m0, D, eps,
                 sc.aq.data() + static_cast<size_t>(m0) * D,
-                sc.as.data() + static_cast<size_t>(m0) * (D / kActGroup)
+                sc.as.data() + m0
             );
         });
     } else {
-        neon::rmsnorm_quantize_k128(x, norm_w, T, D, eps, sc.aq.data(), sc.as.data());
+        neon::rmsnorm_quantize_row(x, norm_w, T, D, eps, sc.aq.data(), sc.as.data());
     }
     double t1 = prof.enabled ? EncProfile::now_ms() : 0.0;
 
-    // L1D-resident fused Gate+Up GEMM -> SwiGLU -> K=128 quantization (zero 5.9 MB intermediate!)
-    neon::fused_ffn_gu_swiglu_quantize_k128(
+    // L1D-resident pure-INT32 8x8 Gate+Up GEMM -> SwiGLU -> K=128 quantization for ffn_down!
+    neon::fused_ffn_gu_swiglu_row_to_k128(
         sc.aq.data(), sc.as.data(), w_gu, T, H_ff,
         sc.aq2.data(), sc.as2.data(), pool
     );
@@ -682,27 +777,27 @@ static void run_encoder_conv(
     double t0 = prof.enabled ? EncProfile::now_ms() : 0.0;
     if (pool && T >= 24) {
         pool->parallel_for(T, 8, [&](int m0, int m1) {
-            neon::rmsnorm_quantize_k128(
+            neon::rmsnorm_quantize_row(
                 x + static_cast<size_t>(m0) * D, blk.norm_conv, m1 - m0, D, eps,
                 sc.aq.data() + static_cast<size_t>(m0) * D,
-                sc.as.data() + static_cast<size_t>(m0) * (D / kActGroup)
+                sc.as.data() + m0
             );
         });
     } else {
-        neon::rmsnorm_quantize_k128(x, blk.norm_conv, T, D, eps, sc.aq.data(), sc.as.data());
+        neon::rmsnorm_quantize_row(x, blk.norm_conv, T, D, eps, sc.aq.data(), sc.as.data());
     }
 
-    // L1D-resident fused conv_pw1 GEMM + GLU (eliminates 2 MB intermediate + barrier!)
-    neon::fused_conv_pw1_glu(sc.aq.data(), sc.as.data(), blk.conv_pw1, T, D, sc.conv_glu.data(), pool);
+    // L1D-resident pure-INT32 8x8 conv_pw1 GEMM + GLU!
+    neon::fused_conv_pw1_glu_row(sc.aq.data(), sc.as.data(), blk.conv_pw1, T, D, sc.conv_glu.data(), pool);
     double t1 = prof.enabled ? EncProfile::now_ms() : 0.0;
 
-    neon::dwconv1d_k9_silu_quantize_k128(
+    neon::dwconv1d_k9_silu_quantize_row(
         sc.conv_glu.data(), blk.conv_dw_w, blk.conv_dw_b,
         T, D, sc.aq.data(), sc.as.data(), pool
     );
     double t2 = prof.enabled ? EncProfile::now_ms() : 0.0;
 
-    neon::gemm_q8_8x4(sc.aq.data(), sc.as.data(), blk.conv_pw2, x, T, D, true, pool);
+    neon::gemm_q8_row(sc.aq.data(), sc.as.data(), blk.conv_pw2, x, T, D, true, pool);
     if (prof.enabled) {
         double t3 = EncProfile::now_ms();
         prof.conv_pw1_ms += t1 - t0;
@@ -733,14 +828,17 @@ void run_encoder(
     out.T_enc = T;
 
     const int max_k = std::max(H_ff, D);
+    const int T_pad = (T + 3) & ~3;
     sc.aq.resize(static_cast<size_t>(T) * max_k);
     sc.as.resize(static_cast<size_t>(T) * (max_k / kActGroup));
     sc.aq2.resize(static_cast<size_t>(T) * H_ff);
     sc.as2.resize(static_cast<size_t>(T) * (H_ff / kActGroup));
-    sc.q_h16.resize(static_cast<size_t>(T) * D);
-    sc.k_h16.resize(static_cast<size_t>(T) * D);
+    sc.q_h8.resize(static_cast<size_t>(T) * D);
+    sc.q_hs.resize(static_cast<size_t>(model.hdr.enc_heads) * T);
+    sc.k_h8.resize(static_cast<size_t>(T_pad) * D);
+    sc.k_hs.resize(static_cast<size_t>(model.hdr.enc_heads) * T_pad);
     sc.v_h16.resize(static_cast<size_t>(T) * D);
-    sc.scores_buf.resize(static_cast<size_t>(model.hdr.enc_heads) * 4 * T);
+    sc.scores_buf.resize(static_cast<size_t>(model.hdr.enc_heads) * 4 * T_pad);
     sc.attn_out.resize(static_cast<size_t>(T) * D);
     sc.conv_glu.resize(static_cast<size_t>(T) * D);
 

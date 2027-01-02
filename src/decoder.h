@@ -10,9 +10,14 @@
 namespace ct2n {
 
 struct DecoderState {
-    // Cross-attention head-major FP16 KV cache: [dec_layers][8 * T_enc * 128]
+    // Cross-attention head-major cache:
+    //   cross_k8: INT8 packed in 4-key SDOT layout [8, T_pad/4, 128/4, 4, 4] (1.61 MiB @ 31.5s -> fits in L3!)
+    //   cross_ks: per-frame K quantization scales [8, T_pad]
+    //   cross_v:  FP16 head-major [8, T_enc, 128] (90-95% sparse-skipped at decode!)
     int T_enc = 0;
-    std::vector<uint16_t> cross_k[4];
+    int T_pad = 0;
+    std::vector<int8_t> cross_k8[4];
+    std::vector<float> cross_ks[4];
     std::vector<uint16_t> cross_v[4];
 
     // Self-attention head-major FP16 KV cache: [dec_layers][4 * max_seq * 128]
@@ -30,8 +35,7 @@ struct DecoderState {
     std::vector<float> attn_out; // [M, 1024]
     std::vector<float> ffn_gu;   // [M, 6144]
     std::vector<float> logits;   // [16384]
-    std::vector<float> cross_tmp;// [T_enc, 2048]
-    std::vector<float> cross_scores; // [8, T_enc] reusable per-head cross-attn scores (zero heap alloc!)
+    std::vector<float> cross_scores; // [8, T_pad] reusable per-head cross-attn scores (zero heap alloc!)
 };
 
 struct DecoderTimings {

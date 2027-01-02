@@ -711,6 +711,89 @@ static void pack_q8_8x4_f32(
     (void)n_panels;
 }
 
+// Pack FP32 [N, K] weight matrix into symmetric 6-bit Q6_sym_G128 blocks (6.125 bpw):
+// [N_pad/8, K/128] contiguous 784-byte blocks (1:1 aligned with K=128 activation groups!):
+//   bytes [  0..767]: 16 pairs x 48B: [16B nib_a][16B nib_b][16B hi2_ab]
+//                     Stored u = q + 32 in [1..63] (q in [-31..31]):
+//                       nib_a[r*4+j] = (u[r, k4_a+j] & 0xF) | ((u[r+4, k4_a+j] & 0xF) << 4)
+//                       nib_b[r*4+j] = (u[r, k4_b+j] & 0xF) | ((u[r+4, k4_b+j] & 0xF) << 4)
+//                       hi2  [r*4+j] = (ha_hi << 6) | (ha_lo << 4) | (hb_lo << 2) | (hb_hi)
+//   bytes [768..783]: 8x FP16 scales
+static void pack_q6_8x128_f32(
+    const float *w_f32, int N, int K,
+    std::vector<uint8_t> &q6_out
+) {
+    const int N_pad = (N + 7) & ~7;
+    const int n_panels = N_pad / 8;
+    const int n_groups = K / 128;
+    q6_out.assign(static_cast<size_t>(n_panels) * n_groups * 784, 0);
+
+    for (int p = 0; p < n_panels; ++p) {
+        for (int g = 0; g < n_groups; ++g) {
+            uint8_t *blk = q6_out.data() + (static_cast<size_t>(p) * n_groups + g) * 784;
+            uint8_t u8r[8][128];
+            uint16_t sc16[8];
+
+            for (int r = 0; r < 8; ++r) {
+                int n = p * 8 + r;
+                if (n >= N) {
+                    std::memset(u8r[r], 32, 128);
+                    sc16[r] = 0;
+                    continue;
+                }
+                const float *row = w_f32 + static_cast<size_t>(n) * K + g * 128;
+                float amax = 0.0f;
+                int k = 0;
+#if defined(__aarch64__) || defined(__arm64__)
+                float32x4_t m0 = vdupq_n_f32(0.0f), m1 = vdupq_n_f32(0.0f);
+                for (; k + 8 <= 128; k += 8) {
+                    m0 = vmaxq_f32(m0, vabsq_f32(vld1q_f32(row + k)));
+                    m1 = vmaxq_f32(m1, vabsq_f32(vld1q_f32(row + k + 4)));
+                }
+                amax = vmaxvq_f32(vmaxq_f32(m0, m1));
+#endif
+                for (; k < 128; ++k) amax = std::max(amax, std::fabs(row[k]));
+
+                float scale = (amax > 1e-12f) ? (amax / 31.0f) : 0.0f;
+                __fp16 hs = static_cast<__fp16>(scale);
+                std::memcpy(&sc16[r], &hs, 2);
+                float sf = static_cast<float>(hs);
+                float inv = (sf > 1e-12f) ? (1.0f / sf) : 0.0f;
+                for (int j = 0; j < 128; ++j) {
+                    int v = static_cast<int>(std::nearbyintf(row[j] * inv));
+                    v = std::max(-31, std::min(31, v));
+                    u8r[r][j] = static_cast<uint8_t>(v + 32);
+                }
+            }
+
+            // Pack 16 pairs x 48 bytes: [16B nib_a][16B nib_b][16B hi2]
+            for (int pr = 0; pr < 16; ++pr) {
+                uint8_t *dst = blk + pr * 48;
+                const int ka = pr * 8;
+                const int kb = ka + 4;
+                for (int r = 0; r < 4; ++r) {
+                    for (int j = 0; j < 4; ++j) {
+                        uint8_t ua_lo = u8r[r    ][ka + j];
+                        uint8_t ua_hi = u8r[r + 4][ka + j];
+                        uint8_t ub_lo = u8r[r    ][kb + j];
+                        uint8_t ub_hi = u8r[r + 4][kb + j];
+                        dst[ 0 + r * 4 + j] = static_cast<uint8_t>((ua_lo & 0x0F) | ((ua_hi & 0x0F) << 4));
+                        dst[16 + r * 4 + j] = static_cast<uint8_t>((ub_lo & 0x0F) | ((ub_hi & 0x0F) << 4));
+                        uint8_t ha_lo = (ua_lo >> 4) & 0x03;
+                        uint8_t ha_hi = (ua_hi >> 4) & 0x03;
+                        uint8_t hb_lo = (ub_lo >> 4) & 0x03;
+                        uint8_t hb_hi = (ub_hi >> 4) & 0x03;
+                        dst[32 + r * 4 + j] = static_cast<uint8_t>(
+                            (ha_hi << 6) | (ha_lo << 4) | (hb_lo << 2) | hb_hi
+                        );
+                    }
+                }
+            }
+            std::memcpy(blk + 768, sc16, 16);
+        }
+    }
+}
+
 // Fast FP32 matrix multiply C[M, N] = A[M, K] @ B[K, N] (used for W_k/W_v @ W_bridge)
 static void matmul_f32_nn(const float *A, const float *B, float *C, int M, int N, int K) {
     std::memset(C, 0, static_cast<size_t>(M) * N * sizeof(float));
@@ -795,6 +878,18 @@ struct TensorList {
         pack_q8_8x4_f32(w_f32, N, K, scale_mul, eq.raw, es.raw);
         items.push_back(std::move(eq));
         items.push_back(std::move(es));
+    }
+
+    void add_q6(const std::string &name, const float *w_f32, int N, int K) {
+        const int N_pad = (N + 7) & ~7;
+        TensorEntry eq;
+        eq.name = name + ".q6";
+        eq.dtype = CT2N_DTYPE_Q6_8X128;
+        eq.ndim = 2;
+        eq.shape[0] = N_pad;
+        eq.shape[1] = K;
+        pack_q6_8x128_f32(w_f32, N, K, eq.raw);
+        items.push_back(std::move(eq));
     }
 };
 
@@ -1129,18 +1224,18 @@ static bool build_ct2n_tensors(
             std::memcpy(w_cat.data(), a.data(), a.size() * sizeof(float));
             std::memcpy(w_cat.data() + a.size(), b.data(), b.size() * sizeof(float));
             std::memcpy(w_cat.data() + a.size() + b.size(), c.data(), c.size() * sizeof(float));
-            tl.add_q8(op + ".self_qkv", w_cat.data(), dec_dim + 2 * kv_dim, dec_dim);
+            tl.add_q6(op + ".self_qkv", w_cat.data(), dec_dim + 2 * kv_dim, dec_dim);
             if (!sf.read_f32(p + ".self_attention.q_norm.weight", a)) { fail(); return; }
             tl.add_f32(op + ".self_qn", a.data(), dec_head_dim);
             if (!sf.read_f32(p + ".self_attention.k_norm.weight", a)) { fail(); return; }
             tl.add_f32(op + ".self_kn", a.data(), dec_head_dim);
             if (!sf.read_f32(p + ".self_attention.o_proj.weight", a)) { fail(); return; }
-            tl.add_q8(op + ".self_o", a.data(), dec_dim, dec_dim);
+            tl.add_q6(op + ".self_o", a.data(), dec_dim, dec_dim);
 
             if (!sf.read_f32(p + ".cross_norm.weight", a)) { fail(); return; }
             tl.add_f32(op + ".cross_norm", a.data(), dec_dim);
             if (!sf.read_f32(p + ".cross_attention.q_proj.weight", a)) { fail(); return; }
-            tl.add_q8(op + ".cross_q", a.data(), dec_dim, dec_dim);
+            tl.add_q6(op + ".cross_q", a.data(), dec_dim, dec_dim);
             if (!sf.read_f32(p + ".cross_attention.k_proj.weight", a) ||
                 !sf.read_f32(p + ".cross_attention.v_proj.weight", b)) { fail(); return; }
             // Algebraic fusion: [dec_dim, dec_dim] @ [dec_dim, enc_dim] -> [dec_dim, enc_dim]
@@ -1153,7 +1248,7 @@ static bool build_ct2n_tensors(
             if (!sf.read_f32(p + ".cross_attention.k_norm.weight", a)) { fail(); return; }
             tl.add_f32(op + ".cross_kn", a.data(), dec_head_dim);
             if (!sf.read_f32(p + ".cross_attention.o_proj.weight", a)) { fail(); return; }
-            tl.add_q8(op + ".cross_o", a.data(), dec_dim, dec_dim);
+            tl.add_q6(op + ".cross_o", a.data(), dec_dim, dec_dim);
 
             if (!sf.read_f32(p + ".ffn_norm.weight", a)) { fail(); return; }
             tl.add_f32(op + ".ffn_norm", a.data(), dec_dim);
@@ -1162,9 +1257,9 @@ static bool build_ct2n_tensors(
             w_cat.resize(a.size() + b.size());
             std::memcpy(w_cat.data(), a.data(), a.size() * sizeof(float));
             std::memcpy(w_cat.data() + a.size(), b.data(), b.size() * sizeof(float));
-            tl.add_q8(op + ".ffn_gu", w_cat.data(), 2 * dec_ffn_dim, dec_dim);
+            tl.add_q6(op + ".ffn_gu", w_cat.data(), 2 * dec_ffn_dim, dec_dim);
             if (!sf.read_f32(p + ".ffn.down_proj.weight", a)) { fail(); return; }
-            tl.add_q8(op + ".ffn_down", a.data(), dec_dim, dec_ffn_dim);
+            tl.add_q6(op + ".ffn_down", a.data(), dec_dim, dec_ffn_dim);
         }
     });
     for (int l = 0; l < dec_layers; ++l) if (!dec_ok[l]) return false;
@@ -1176,7 +1271,7 @@ static bool build_ct2n_tensors(
         if (!sf.read_f32("transf_decoder._decoder.final_norm.weight", tmp)) return false;
         tail.add_f32("dec.final_norm", tmp.data(), dec_dim);
         if (!sf.read_f32("transf_decoder._decoder.embedding.token_embedding.weight", tmp)) return false;
-        tail.add_q8("dec.embed_proj", tmp.data(), vocab_size, dec_dim);
+        tail.add_q6("dec.embed_proj", tmp.data(), vocab_size, dec_dim);
 
         // CTC head
         if (!sf.read_f32("aux_ctc.heads.8.net.1.weight", tmp)) return false;

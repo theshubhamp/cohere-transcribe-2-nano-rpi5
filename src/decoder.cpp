@@ -38,53 +38,89 @@ static void prepare_cross_kv(
     const int dec_d = model.hdr.dec_dim;      // 1024
     const int H = model.hdr.dec_heads;        // 8
     const int HD = model.hdr.dec_head_dim;    // 128
+    const int n_layers = model.hdr.dec_layers;// 4
     const float eps = model.hdr.rms_norm_eps;
+    const int T_pad = (T_enc + 3) & ~3;
 
     st.T_enc = T_enc;
+    st.T_pad = T_pad;
     st.aq.resize(static_cast<size_t>(T_enc) * enc_d);
     st.as.resize(static_cast<size_t>(T_enc) * (enc_d / kActGroup));
-    st.cross_tmp.resize(static_cast<size_t>(T_enc) * (2 * dec_d));
-    st.cross_scores.resize(static_cast<size_t>(H) * T_enc);
+    st.cross_scores.resize(static_cast<size_t>(H) * T_pad);
 
-    // Quantize encoder output ONCE for all 4 decoder layers (parallelized for T_enc >= 24)!
+    for (int l = 0; l < n_layers; ++l) {
+        st.cross_k8[l].resize(static_cast<size_t>(H) * T_pad * HD);
+        st.cross_ks[l].resize(static_cast<size_t>(H) * T_pad);
+        st.cross_v[l].resize(static_cast<size_t>(H) * T_enc * HD);
+    }
+
+    // Quantize encoder output ONCE for all 4 decoder layers (per-row INT8 for pure-INT32 8x8!)
     if (pool && T_enc >= 24) {
         pool->parallel_for(T_enc, 8, [&](int m0, int m1) {
-            neon::quantize_k128(
+            neon::quantize_row(
                 enc_out + static_cast<size_t>(m0) * enc_d, m1 - m0, enc_d,
                 st.aq.data() + static_cast<size_t>(m0) * enc_d,
-                st.as.data() + static_cast<size_t>(m0) * (enc_d / kActGroup)
+                st.as.data() + m0
             );
         });
     } else {
-        neon::quantize_k128(enc_out, T_enc, enc_d, st.aq.data(), st.as.data());
+        neon::quantize_row(enc_out, T_enc, enc_d, st.aq.data(), st.as.data());
     }
 
-    for (int l = 0; l < model.hdr.dec_layers; ++l) {
-        const auto &dl = model.dec_layers[l];
-        neon::gemm_q8_8x4(st.aq.data(), st.as.data(), dl.cross_kv, st.cross_tmp.data(), T_enc, 2 * dec_d, false, pool);
+    // Fused 32-task (4 layers x 8 heads) single-barrier Cross-KV projection:
+    // Eliminates 12.8 MB st.cross_tmp + 7 barriers, packs K into L3-resident 4-key INT8 SDOT blocks!
+    const int p_head = HD / 8; // 16 panels per head
+    const int p_d = dec_d / 8; // 128 panels per K or V block
+    const int total_tasks = n_layers * H;
 
-        st.cross_k[l].resize(static_cast<size_t>(H) * T_enc * HD);
-        st.cross_v[l].resize(static_cast<size_t>(H) * T_enc * HD);
+    auto lh_work = [&](int t_begin, int t_end) {
+        constexpr int MC_STEP = 32; // exact multiple of 8 (8x8 asm!) AND 4 (4-key SDOT packing!)
+        constexpr int MC_MAX = 40;
+        alignas(64) float tile[MC_MAX * 128]; // 20 KB L1D-resident!
 
-        // Apply per-head K-RMSNorm and transpose K & V into head-major FP16 [H, T_enc, HD]
-        auto work = [&](int h_begin, int h_end) {
-            alignas(64) float k_normed[128];
-            for (int h = h_begin; h < h_end; ++h) {
-                uint16_t *kh_dst = st.cross_k[l].data() + static_cast<size_t>(h) * T_enc * HD;
-                uint16_t *vh_dst = st.cross_v[l].data() + static_cast<size_t>(h) * T_enc * HD;
-                for (int t = 0; t < T_enc; ++t) {
-                    const float *row = st.cross_tmp.data() + static_cast<size_t>(t) * (2 * dec_d);
-                    const float *k_src = row + h * HD;
-                    const float *v_src = row + dec_d + h * HD;
-                    std::memcpy(k_normed, k_src, HD * sizeof(float));
-                    neon::head_rmsnorm_f32(k_normed, dl.cross_kn, 1, 1, HD, eps);
-                    neon::f32_to_f16(k_normed, kh_dst + static_cast<size_t>(t) * HD, HD);
-                    neon::f32_to_f16(v_src, vh_dst + static_cast<size_t>(t) * HD, HD);
+        for (int task = t_begin; task < t_end; ++task) {
+            const int l = task / H;
+            const int h = task % H;
+            const auto &dl = model.dec_layers[l];
+            const int pk0 = h * p_head;
+            const int pv0 = p_d + h * p_head;
+
+            int8_t   *kh8_dst = st.cross_k8[l].data() + static_cast<size_t>(h) * T_pad * HD;
+            float    *khs_dst = st.cross_ks[l].data() + static_cast<size_t>(h) * T_pad;
+            uint16_t *vh_dst  = st.cross_v[l].data()  + static_cast<size_t>(h) * T_enc * HD;
+
+            for (int m0 = 0; m0 < T_enc; ) {
+                int rem = T_enc - m0;
+                int mc = (rem <= MC_MAX) ? rem : MC_STEP;
+                const int8_t *am_q = st.aq.data() + static_cast<size_t>(m0) * enc_d;
+                const float  *am_s = st.as.data() + m0;
+
+                // K_h tile -> K-RMSNorm -> 4-key INT8 SDOT blocks
+                neon::gemm_panels_tile_q8_row(am_q, am_s, dl.cross_kv, pk0, pk0 + p_head, tile, mc, HD, false);
+                neon::head_rmsnorm_f32(tile, dl.cross_kn, mc, 1, HD, eps);
+                for (int r = 0; r < mc; r += 4) {
+                    int n_valid = std::min(4, mc - r);
+                    int b = (m0 + r) / 4;
+                    neon::pack_k4_i8_d128(
+                        tile + static_cast<size_t>(r) * HD, n_valid,
+                        kh8_dst + static_cast<size_t>(b) * 4 * HD,
+                        khs_dst + static_cast<size_t>(b) * 4
+                    );
                 }
+
+                // V_h tile -> FP16 directly
+                neon::gemm_panels_tile_q8_row(am_q, am_s, dl.cross_kv, pv0, pv0 + p_head, tile, mc, HD, false);
+                neon::f32_to_f16(tile, vh_dst + static_cast<size_t>(m0) * HD, static_cast<size_t>(mc) * HD);
+
+                m0 += mc;
             }
-        };
-        if (pool && pool->num_threads() > 1) pool->parallel_for(H, 1, work);
-        else work(0, H);
+        }
+    };
+
+    if (pool && pool->num_threads() > 1) {
+        pool->parallel_for(total_tasks, 1, lh_work);
+    } else {
+        lh_work(0, total_tasks);
     }
 }
 
@@ -118,9 +154,9 @@ static int32_t decoder_step(
     st.attn_out.resize(static_cast<size_t>(M) * D);
     if (M > 1) st.ffn_gu.resize(static_cast<size_t>(M) * (2 * H_ff));
 
-    // 1. Token embeddings from tied packed INT8 matrix
+    // 1. Token embeddings from tied packed Q6 matrix
     for (int m = 0; m < M; ++m) {
-        neon::dequant_row_q8_8x4(model.dec_embed_proj, token_ids[m], st.x.data() + static_cast<size_t>(m) * D);
+        neon::dequant_row_q6_8x128(model.dec_embed_proj, token_ids[m], st.x.data() + static_cast<size_t>(m) * D);
     }
 
     // 2. 4 Decoder Layers
@@ -130,7 +166,7 @@ static int32_t decoder_step(
         // ---- Self-Attention (Causal GQA 8/4 with QK-RMSNorm + RoPE) ----
         double t0 = pe ? now_ms() : 0.0;
         neon::rmsnorm_quantize_k128(st.x.data(), dl.self_norm, M, D, eps, st.aq.data(), st.as.data());
-        neon::gemm_q8_8x4(st.aq.data(), st.as.data(), dl.self_qkv, st.qkv.data(), M, D + 2 * KVH * HD, false, pool, step_threads);
+        neon::gemm_q6_8x128(st.aq.data(), st.as.data(), dl.self_qkv, st.qkv.data(), M, D + 2 * KVH * HD, false, pool, step_threads);
         double t1 = pe ? now_ms() : 0.0;
 
         // Apply QK-RMSNorm + RoPE and append K, V to self FP16 KV cache
@@ -175,24 +211,26 @@ static int32_t decoder_step(
         double t2 = pe ? now_ms() : 0.0;
 
         neon::quantize_k128(st.attn_out.data(), M, D, st.aq.data(), st.as.data());
-        neon::gemm_q8_8x4(st.aq.data(), st.as.data(), dl.self_o, st.x.data(), M, D, true, pool, step_threads);
+        neon::gemm_q6_8x128(st.aq.data(), st.as.data(), dl.self_o, st.x.data(), M, D, true, pool, step_threads);
         double t3 = pe ? now_ms() : 0.0;
 
-        // ---- Cross-Attention (MHA 8/8 over precomputed FP16 cross-KV cache) ----
+        // ---- Cross-Attention (MHA 8/8 over precomputed INT8-K / FP16-V cross-KV cache) ----
         neon::rmsnorm_quantize_k128(st.x.data(), dl.cross_norm, M, D, eps, st.aq.data(), st.as.data());
-        neon::gemm_q8_8x4(st.aq.data(), st.as.data(), dl.cross_q, st.q_cross.data(), M, D, false, pool, step_threads);
+        neon::gemm_q6_8x128(st.aq.data(), st.as.data(), dl.cross_q, st.q_cross.data(), M, D, false, pool, step_threads);
         neon::head_rmsnorm_f32(st.q_cross.data(), dl.cross_qn, M, H, HD, eps);
         double t4 = pe ? now_ms() : 0.0;
 
         auto cross_head_work = [&](int h_begin, int h_end) {
+            const int T_pad = st.T_pad;
             for (int h = h_begin; h < h_end; ++h) {
-                float *scores = st.cross_scores.data() + static_cast<size_t>(h) * T_enc;
-                const uint16_t *k_base = st.cross_k[l].data() + static_cast<size_t>(h) * T_enc * HD;
-                const uint16_t *v_base = st.cross_v[l].data() + static_cast<size_t>(h) * T_enc * HD;
+                float *scores = st.cross_scores.data() + static_cast<size_t>(h) * T_pad;
+                const int8_t   *k8_base = st.cross_k8[l].data() + static_cast<size_t>(h) * T_pad * HD;
+                const float    *ks_base = st.cross_ks[l].data() + static_cast<size_t>(h) * T_pad;
+                const uint16_t *v_base  = st.cross_v[l].data()  + static_cast<size_t>(h) * T_enc * HD;
                 for (int m = 0; m < M; ++m) {
                     const float *qv = st.q_cross.data() + static_cast<size_t>(m) * D + h * HD;
                     float *ov = st.attn_out.data() + static_cast<size_t>(m) * D + h * HD;
-                    neon::attn_head_f16_d128(qv, k_base, v_base, T_enc, scale, scores, ov);
+                    neon::attn_head_k8_v16_d128(qv, k8_base, ks_base, v_base, T_enc, scale, scores, ov);
                 }
             }
         };
@@ -205,27 +243,24 @@ static int32_t decoder_step(
         double t5 = pe ? now_ms() : 0.0;
 
         neon::quantize_k128(st.attn_out.data(), M, D, st.aq.data(), st.as.data());
-        neon::gemm_q8_8x4(st.aq.data(), st.as.data(), dl.cross_o, st.x.data(), M, D, true, pool, step_threads);
+        neon::gemm_q6_8x128(st.aq.data(), st.as.data(), dl.cross_o, st.x.data(), M, D, true, pool, step_threads);
         double t6 = pe ? now_ms() : 0.0;
 
-        // ---- SwiGLU FFN ----
+        // ---- SwiGLU FFN (Q6_sym_G128, 6.125 bpw: -23.4% DRAM across entire decoder, zero CER loss!) ----
         neon::rmsnorm_quantize_k128(st.x.data(), dl.ffn_norm, M, D, eps, st.aq.data(), st.as.data());
         if (M == 1) {
-            // Fused L1D-resident M=1 Gate+Up GEMV -> SwiGLU -> K=128 quantize (zero 24 KB round-trip!)
-            // Safe to write into st.aq/st.as via separate small temp? No: st.aq is input [1024]!
-            // Use stack copy of 1024-byte input a_q + 32-byte a_s so output writes directly into st.aq/st.as!
             alignas(64) int8_t in_q[1024];
             alignas(64) float in_s[8];
             std::memcpy(in_q, st.aq.data(), static_cast<size_t>(D));
             std::memcpy(in_s, st.as.data(), static_cast<size_t>(D / kActGroup) * sizeof(float));
-            neon::fused_dec_ffn_gu_swiglu_q8(in_q, in_s, dl.ffn_gu, H_ff, st.aq.data(), st.as.data(), pool, step_threads);
+            neon::fused_dec_ffn_gu_swiglu_q6(in_q, in_s, dl.ffn_gu, H_ff, st.aq.data(), st.as.data(), pool, step_threads);
         } else {
-            neon::gemm_q8_8x4(st.aq.data(), st.as.data(), dl.ffn_gu, st.ffn_gu.data(), M, 2 * H_ff, false, pool, step_threads);
+            neon::gemm_q6_8x128(st.aq.data(), st.as.data(), dl.ffn_gu, st.ffn_gu.data(), M, 2 * H_ff, false, pool, step_threads);
             neon::swiglu_quantize_k128(st.ffn_gu.data(), M, H_ff, st.aq.data(), st.as.data());
         }
         double t7 = pe ? now_ms() : 0.0;
 
-        neon::gemm_q8_8x4(st.aq.data(), st.as.data(), dl.ffn_down, st.x.data(), M, D, true, pool, step_threads);
+        neon::gemm_q6_8x128(st.aq.data(), st.as.data(), dl.ffn_down, st.x.data(), M, D, true, pool, step_threads);
         double t8 = pe ? now_ms() : 0.0;
 
         if (pe) {
@@ -240,11 +275,11 @@ static int32_t decoder_step(
         }
     }
 
-    // 3. Final RMSNorm + Fused LM Head GEMV + Argmax (zero 64 KB logits round-trip!)
+    // 3. Final RMSNorm + Fused Q6 LM Head GEMV + Argmax (zero 64 KB logits round-trip!)
     double tl0 = pe ? now_ms() : 0.0;
     const float *last_x = st.x.data() + static_cast<size_t>(M - 1) * D;
     neon::rmsnorm_quantize_k128(last_x, model.dec_final_norm, 1, D, eps, st.aq.data(), st.as.data());
-    int32_t tok = neon::gemv_argmax_q8_8x4(st.aq.data(), st.as.data(), model.dec_embed_proj, pool, gemv_threads);
+    int32_t tok = neon::gemv_argmax_q6_8x128(st.aq.data(), st.as.data(), model.dec_embed_proj, pool, gemv_threads);
     if (pe) prof->lmhead_ms += now_ms() - tl0;
     return tok;
 }

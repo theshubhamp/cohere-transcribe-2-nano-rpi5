@@ -107,6 +107,17 @@ bool Model::load_from_bytes(const uint8_t *base, size_t size, const char *label)
         return w;
     };
 
+    auto get_q6 = [&](const std::string &name, bool has_bias, int logical_n = -1) -> WeightQ6 {
+        WeightQ6 w{};
+        const auto *dq = find_desc(name + ".q6");
+        if (!dq) return w;
+        w.blocks = base + dq->offset;
+        w.bias = has_bias ? get_f32(name + ".b") : nullptr;
+        w.N = (logical_n > 0) ? logical_n : dq->shape[0];
+        w.K = dq->shape[1];
+        return w;
+    };
+
     mel_filters = get_f32("mel_filters");
     tok_main_blob = get_u8("tokenizer.main", tok_main_size);
     tok_align_blob = get_u8("tokenizer.align", tok_align_size);
@@ -155,23 +166,23 @@ bool Model::load_from_bytes(const uint8_t *base, size_t size, const char *label)
         std::string p = "dec." + std::to_string(l);
         auto &d = dec_layers[l];
         d.self_norm = get_f32(p + ".self_norm");
-        d.self_qkv = get_q8(p + ".self_qkv", false);
+        d.self_qkv = get_q6(p + ".self_qkv", false);
         d.self_qn = get_f32(p + ".self_qn");
         d.self_kn = get_f32(p + ".self_kn");
-        d.self_o = get_q8(p + ".self_o", false);
+        d.self_o = get_q6(p + ".self_o", false);
         d.cross_norm = get_f32(p + ".cross_norm");
-        d.cross_q = get_q8(p + ".cross_q", false);
+        d.cross_q = get_q6(p + ".cross_q", false);
         d.cross_kv = get_q8(p + ".cross_kv", false);
         d.cross_qn = get_f32(p + ".cross_qn");
         d.cross_kn = get_f32(p + ".cross_kn");
-        d.cross_o = get_q8(p + ".cross_o", false);
+        d.cross_o = get_q6(p + ".cross_o", false);
         d.ffn_norm = get_f32(p + ".ffn_norm");
-        d.ffn_gu = get_q8(p + ".ffn_gu", false);
-        d.ffn_down = get_q8(p + ".ffn_down", false);
-        if (!d.self_qkv.q || !d.ffn_down.q) return false;
+        d.ffn_gu = get_q6(p + ".ffn_gu", false);
+        d.ffn_down = get_q6(p + ".ffn_down", false);
+        if (!d.self_qkv.blocks || !d.ffn_down.blocks) return false;
     }
     dec_final_norm = get_f32("dec.final_norm");
-    dec_embed_proj = get_q8("dec.embed_proj", false, hdr.vocab_size);
+    dec_embed_proj = get_q6("dec.embed_proj", false, hdr.vocab_size);
 
     // Alignment heads
     align.ctc = get_q8("align.ctc", true, hdr.align_ctc_vocab);

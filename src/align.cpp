@@ -277,7 +277,6 @@ static void groupnorm1_quantize_k128(
 
     auto work = [&](int t_begin, int t_end) {
         alignas(64) float row_norm[256];
-        const int n_groups = C / kActGroup;
         for (int t = t_begin; t < t_end; ++t) {
             const float *xr = x + static_cast<size_t>(t) * C;
 #if defined(__aarch64__) || defined(__arm64__)
@@ -288,10 +287,10 @@ static void groupnorm1_quantize_k128(
 #else
             for (int c = 0; c < C; ++c) row_norm[c] = xr[c] * aff_s[c] + aff_b[c];
 #endif
-            neon::quantize_k128(
+            neon::quantize_row(
                 row_norm, 1, C,
                 out_q + static_cast<size_t>(t) * C,
-                out_s + static_cast<size_t>(t) * n_groups
+                out_s + t
             );
         }
     };
@@ -300,11 +299,7 @@ static void groupnorm1_quantize_k128(
     else work(0, T);
 }
 
-// L1D-resident tiled 5-tap dilated Conv1d (k=5, pad=2*dilation) for C_out=256:
-// Keeps all 5 taps (320 KB) hot in L2/L3 while accumulating all 5 taps into a 30 KB L1D tile
-// [MC=30, 256], eliminating ~150 MB of intermediate DRAM read-modify-writes + 20 barriers!
-// If out_q != nullptr, fuses SiLU + K=128 quantization straight out of L1D (no conv_tmp buffer!).
-// Otherwise adds directly into out_add[T, 256] (for mel_projection)!
+// L1D-resident tiled 5-tap dilated Conv1d (k=5, pad=2*dilation) for C_out=256 using pure-INT32 8x8 SDOT!
 static void conv1d_k5_dilated_tiled_q8(
     const int8_t *in_q, const float *in_s, int T, int C_in,
     const WeightQ8 taps[5], const float *bias,
@@ -313,25 +308,22 @@ static void conv1d_k5_dilated_tiled_q8(
     int8_t *out_q, float *out_s,
     ThreadPool *pool
 ) {
-    const int n_groups_in = C_in / kActGroup;
     constexpr int C_out = 256;
     constexpr int n_panels_out = C_out / 8; // 32
     WeightQ8 tap2_bias = taps[2];
     tap2_bias.bias = bias;
 
     auto tile_work = [&](int t_begin, int t_end) {
-        constexpr int MC = 30; // 6 exact 5x8 asm tiles; 30 x 256 x 4B = 30 KB in L1D!
+        constexpr int MC = 32; // 4 exact 8x8 pure-INT32 asm tiles; 32 x 256 x 4B = 32 KB in L1D!
         alignas(64) float tile[MC * C_out];
 
         for (int t0 = t_begin; t0 < t_end; t0 += MC) {
             int mc = std::min(MC, t_end - t0);
-            // Tap 2 (shift == 0, covers all mc rows, initializes tile with bias)
-            neon::gemm_panels_tile_q8_8x4(
+            neon::gemm_panels_tile_q8_row(
                 in_q + static_cast<size_t>(t0) * C_in,
-                in_s + static_cast<size_t>(t0) * n_groups_in,
+                in_s + t0,
                 tap2_bias, 0, n_panels_out, tile, mc, C_out, false
             );
-            // Taps 0, 1, 3, 4 accumulated directly into the same 30 KB L1D tile!
             for (int tap = 0; tap < 5; ++tap) {
                 if (tap == 2) continue;
                 int shift = (tap - 2) * dilation;
@@ -339,19 +331,19 @@ static void conv1d_k5_dilated_tiled_q8(
                 int r1 = std::min(mc, T - t0 - shift);
                 if (r1 <= r0) continue;
                 int tin = t0 + r0 + shift;
-                neon::gemm_panels_tile_q8_8x4(
+                neon::gemm_panels_tile_q8_row(
                     in_q + static_cast<size_t>(tin) * C_in,
-                    in_s + static_cast<size_t>(tin) * n_groups_in,
+                    in_s + tin,
                     taps[tap], 0, n_panels_out,
                     tile + static_cast<size_t>(r0) * C_out, r1 - r0, C_out, true
                 );
             }
             if (out_q) {
                 neon::silu_inplace_f32(tile, static_cast<size_t>(mc) * C_out);
-                neon::quantize_k128(
+                neon::quantize_row(
                     tile, mc, C_out,
                     out_q + static_cast<size_t>(t0) * C_out,
-                    out_s + static_cast<size_t>(t0) * (C_out / kActGroup)
+                    out_s + t0
                 );
             } else if (out_add) {
                 neon::add_f32(out_add + static_cast<size_t>(t0) * C_out, tile, static_cast<size_t>(mc) * C_out);
@@ -359,8 +351,8 @@ static void conv1d_k5_dilated_tiled_q8(
         }
     };
 
-    if (pool && T >= 60) {
-        pool->parallel_for(T, 30, tile_work);
+    if (pool && T >= 64) {
+        pool->parallel_for(T, 32, tile_work);
     } else {
         tile_work(0, T);
     }
@@ -381,11 +373,11 @@ static void run_word_boundary_head(
 
     // 1. Project encoder block 18 output [T_enc, 768] -> [T_enc, 256]
     std::vector<int8_t> aq(static_cast<size_t>(std::max(T_enc * D_enc, T_mel * D_bh)));
-    std::vector<float> as(static_cast<size_t>(std::max(T_enc * (D_enc / kActGroup), T_mel * (D_bh / kActGroup))));
+    std::vector<float> as(static_cast<size_t>(std::max(T_enc, T_mel)));
     std::vector<float> enc_proj(static_cast<size_t>(T_enc) * D_bh);
 
-    neon::quantize_k128(enc_h18, T_enc, D_enc, aq.data(), as.data());
-    neon::gemm_q8_8x4(aq.data(), as.data(), model.align.bh_enc, enc_proj.data(), T_enc, D_bh, false, pool);
+    neon::quantize_row(enc_h18, T_enc, D_enc, aq.data(), as.data());
+    neon::gemm_q8_row(aq.data(), as.data(), model.align.bh_enc, enc_proj.data(), T_enc, D_bh, false, pool);
 
     // 2. Upsample 8x with subframe_embeddings + trim/pad to T_mel
     std::vector<float> h(static_cast<size_t>(T_mel) * D_bh, 0.0f);
@@ -412,14 +404,14 @@ static void run_word_boundary_head(
     // 3. Fused L1D-tiled mel_projection(mel) added directly into h (zero 3.2 MB conv_tmp!)
     if (pool && T_mel >= 64) {
         pool->parallel_for(T_mel, 32, [&](int a, int z) {
-            neon::quantize_k128(
+            neon::quantize_row(
                 mel + static_cast<size_t>(a) * n_mel, z - a, n_mel,
                 aq.data() + static_cast<size_t>(a) * n_mel,
-                as.data() + static_cast<size_t>(a) * (n_mel / kActGroup)
+                as.data() + a
             );
         });
     } else {
-        neon::quantize_k128(mel, T_mel, n_mel, aq.data(), as.data());
+        neon::quantize_row(mel, T_mel, n_mel, aq.data(), as.data());
     }
     conv1d_k5_dilated_tiled_q8(
         aq.data(), as.data(), T_mel, n_mel,
@@ -428,9 +420,9 @@ static void run_word_boundary_head(
     );
 
     // 4. Four dilated residual blocks (dilations = 1, 2, 4, 8):
-    //    Fused 5-tap Conv1d + SiLU + K=128 quantize straight out of 30 KB L1D tile!
+    //    Fused 5-tap Conv1d + SiLU + per-row quantize straight out of 32 KB L1D tile!
     std::vector<int8_t> aq2(static_cast<size_t>(T_mel) * D_bh);
-    std::vector<float> as2(static_cast<size_t>(T_mel) * (D_bh / kActGroup));
+    std::vector<float> as2(static_cast<size_t>(T_mel));
     constexpr int kDilations[4] = {1, 2, 4, 8};
     for (int bi = 0; bi < 4; ++bi) {
         const auto &blk = model.align.bh_blocks[bi];
@@ -440,7 +432,7 @@ static void run_word_boundary_head(
             blk.conv_taps, blk.conv_b,
             kDilations[bi], nullptr, aq2.data(), as2.data(), pool
         );
-        neon::gemm_q8_8x4(aq2.data(), as2.data(), blk.pw, h.data(), T_mel, D_bh, true, pool);
+        neon::gemm_q8_row(aq2.data(), as2.data(), blk.pw, h.data(), T_mel, D_bh, true, pool);
     }
 
     // 5. Classifier [T_mel, 256] -> [T_mel + 1, 2] log-sigmoid scores (duplicate last frame!)
@@ -520,10 +512,12 @@ AlignOutput run_alignment(
         return out;
     }
 
-    // 2. FUSED CTC GEMM + Online LogSumExp directly from L1D tiles!
-    // Eliminates the 24 MB [T_enc, 14965] logits allocation, page faults, DRAM write & 2nd DRAM read!
+    // 2. Active-only CTC GEMM (zero logsumexp!):
+    // In CTC Viterbi forced alignment, every valid path visits exactly one state per frame,
+    // so subtracting logsumexp(t) shifts ALL path scores by the exact same constant -sum_t lse(t)
+    // and leaves the optimal path bit-for-bit identical! Thus we only compute the ~20-100 active
+    // transcript classes (+ blank_id) instead of all 14,965 classes (~30-80x less compute & DRAM!).
     const int D = model.hdr.enc_dim;
-    const int V_ctc = model.hdr.align_ctc_vocab;
 
     std::vector<int8_t> aq(static_cast<size_t>(T_enc) * D);
     std::vector<float> as(static_cast<size_t>(T_enc) * (D / kActGroup));
@@ -559,65 +553,63 @@ AlignOutput run_alignment(
     unique_classes.push_back(blank_id);
     const int n_compact = static_cast<int>(unique_classes.size());
 
-    // Pre-index active compact classes per 32-panel (256-col) column chunk
-    const int n_panels = (V_ctc + 7) / 8;
-    constexpr int kChunkPanels = 32; // 256 cols
-    const int n_chunks = (n_panels + kChunkPanels - 1) / kChunkPanels;
-    std::vector<std::vector<std::pair<int, int>>> chunk_active(n_chunks);
+    // Group active classes by 8-col weight panel so each touched panel is computed once!
+    struct ActivePanel {
+        int panel;
+        int n_lanes;
+        int lane[8];
+        int compact_idx[8];
+    };
+    std::vector<std::pair<int, int>> sorted_cls(n_compact);
     for (int c = 0; c < n_compact; ++c) {
-        int col = unique_classes[c];
-        int ci = col / (kChunkPanels * 8);
-        if (ci >= 0 && ci < n_chunks) {
-            chunk_active[ci].push_back({col - ci * (kChunkPanels * 8), c});
+        sorted_cls[c] = {unique_classes[c], c};
+    }
+    std::sort(sorted_cls.begin(), sorted_cls.end());
+
+    std::vector<ActivePanel> active_panels;
+    active_panels.reserve(n_compact);
+    for (const auto &kv : sorted_cls) {
+        int p = kv.first / 8;
+        int ln = kv.first & 7;
+        if (active_panels.empty() || active_panels.back().panel != p) {
+            ActivePanel ap{};
+            ap.panel = p;
+            ap.n_lanes = 1;
+            ap.lane[0] = ln;
+            ap.compact_idx[0] = kv.second;
+            active_panels.push_back(ap);
+        } else {
+            ActivePanel &ap = active_panels.back();
+            ap.lane[ap.n_lanes] = ln;
+            ap.compact_idx[ap.n_lanes] = kv.second;
+            ++ap.n_lanes;
         }
     }
 
-    const int nt = (pool && pool->num_threads() > 1) ? std::min(pool->num_threads(), 16) : 1;
-    std::vector<float> partial_max(static_cast<size_t>(nt) * T_enc, -1e30f);
-    std::vector<float> partial_sum(static_cast<size_t>(nt) * T_enc, 0.0f);
-    std::vector<float> compact_raw(static_cast<size_t>(T_enc) * n_compact, 0.0f);
+    // Class-major [n_compact, T_enc] avoids false sharing when parallelizing over active panels
+    std::vector<float> compact_t(static_cast<size_t>(n_compact) * T_enc, 0.0f);
+    const int n_ap = static_cast<int>(active_panels.size());
 
-    auto ctc_thread_work = [&](int tid, int active) {
-        int c_begin = (n_chunks * tid) / active;
-        int c_end   = (n_chunks * (tid + 1)) / active;
-        float *pmax = partial_max.data() + static_cast<size_t>(tid) * T_enc;
-        float *psum = partial_sum.data() + static_cast<size_t>(tid) * T_enc;
+    auto panel_work = [&](int ap_begin, int ap_end) {
         constexpr int MC_STEP = 30;
         constexpr int MC_MAX = 40;
-        alignas(64) float tile[MC_MAX * 256]; // 40 KB L1D-resident!
+        alignas(64) float tile[MC_MAX * 8]; // 1.28 KB L1D-resident!
 
-        for (int ci = c_begin; ci < c_end; ++ci) {
-            int pb = ci * kChunkPanels;
-            int pe = std::min(pb + kChunkPanels, n_panels);
-            int ncols = std::min((pe - pb) * 8, V_ctc - pb * 8);
-            const auto &act_cols = chunk_active[ci];
-
+        for (int ai = ap_begin; ai < ap_end; ++ai) {
+            const ActivePanel &ap = active_panels[ai];
             for (int m0 = 0; m0 < T_enc; ) {
                 int rem = T_enc - m0;
                 int mc = (rem <= MC_MAX) ? rem : MC_STEP;
                 neon::gemm_panels_tile_q8_8x4(
                     aq.data() + static_cast<size_t>(m0) * D,
                     as.data() + static_cast<size_t>(m0) * (D / kActGroup),
-                    model.align.ctc, pb, pe, tile, mc, 256, false
+                    model.align.ctc, ap.panel, ap.panel + 1, tile, mc, 8, false
                 );
-                for (int r = 0; r < mc; ++r) {
-                    int t = m0 + r;
-                    const float *row = tile + r * 256;
-                    float chunk_lse = neon::logsumexp_f32(row, ncols);
-                    if (pmax[t] < -1e29f) {
-                        pmax[t] = chunk_lse;
-                        psum[t] = 1.0f;
-                    } else if (chunk_lse > pmax[t]) {
-                        psum[t] = psum[t] * std::exp(pmax[t] - chunk_lse) + 1.0f;
-                        pmax[t] = chunk_lse;
-                    } else {
-                        psum[t] += std::exp(chunk_lse - pmax[t]);
-                    }
-                    if (!act_cols.empty()) {
-                        float *dst = compact_raw.data() + static_cast<size_t>(t) * n_compact;
-                        for (const auto &kv : act_cols) {
-                            dst[kv.second] = row[kv.first];
-                        }
+                for (int li = 0; li < ap.n_lanes; ++li) {
+                    int ln = ap.lane[li];
+                    float *dst = compact_t.data() + static_cast<size_t>(ap.compact_idx[li]) * T_enc + m0;
+                    for (int r = 0; r < mc; ++r) {
+                        dst[r] = tile[r * 8 + ln];
                     }
                 }
                 m0 += mc;
@@ -625,29 +617,19 @@ AlignOutput run_alignment(
         }
     };
 
-    if (nt > 1) pool->parallel_for_threads_capped(nt, ctc_thread_work);
-    else ctc_thread_work(0, 1);
+    if (pool && pool->num_threads() > 1 && n_ap >= 8) {
+        pool->parallel_for(n_ap, 2, panel_work);
+    } else {
+        panel_work(0, n_ap);
+    }
 
-    // Combine <= 4 threads' online logsumexp per frame -> exact compact_lp
+    // Transpose [n_compact, T_enc] -> [T_enc * split, n_compact] raw logits (Viterbi-identical to log_probs!)
     std::vector<float> compact_lp(static_cast<size_t>(T_enc * split) * n_compact);
     for (int t = 0; t < T_enc; ++t) {
-        float gmax = -1e30f;
-        for (int tid = 0; tid < nt; ++tid) {
-            float m = partial_max[static_cast<size_t>(tid) * T_enc + t];
-            if (m > gmax) gmax = m;
-        }
-        float gsum = 0.0f;
-        for (int tid = 0; tid < nt; ++tid) {
-            float m = partial_max[static_cast<size_t>(tid) * T_enc + t];
-            float s = partial_sum[static_cast<size_t>(tid) * T_enc + t];
-            if (m > -1e29f) gsum += s * std::exp(m - gmax);
-        }
-        float lse = gmax + std::log(gsum);
-        const float *raw = compact_raw.data() + static_cast<size_t>(t) * n_compact;
         for (int s = 0; s < split; ++s) {
             float *dst = compact_lp.data() + static_cast<size_t>(t * split + s) * n_compact;
             for (int c = 0; c < n_compact; ++c) {
-                dst[c] = raw[c] - lse;
+                dst[c] = compact_t[static_cast<size_t>(c) * T_enc + t];
             }
         }
     }

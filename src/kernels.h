@@ -29,6 +29,18 @@ struct WeightQ8 {
     int K;                // input channels (multiple of 128)
 };
 
+// Packed symmetric 6-bit weight matrix (Q6_sym_G128, 6.125 bits/weight):
+// [N_pad/8, K/128] contiguous 784-byte blocks (1:1 aligned with K=128 activation groups!):
+//   bytes [  0..767]: 16 pairs x 48B: [16B nib_a][16B nib_b][16B hi2_ab]
+//                     Each stored weight is unsigned u = q + 32 in [1..63] (zero SUB in inner loop!)
+//   bytes [768..783]: 8x FP16 scales
+struct WeightQ6 {
+    const uint8_t *blocks; // [N_pad/8, K/128, 784]
+    const float *bias;     // [N_pad] or nullptr
+    int N;
+    int K;                 // multiple of 128
+};
+
 // ---- Reference kernels (portable scalar C++, used for unit-test verification) ----
 namespace ref {
 
@@ -53,8 +65,17 @@ namespace neon {
 // Quantize [M, K] FP32 -> INT8 + per-128-element scales
 void quantize_k128(const float *x, int M, int K, int8_t *q, float *scales);
 
+// Quantize [M, K] FP32 -> INT8 + 1 scale per row (enables zero-break pure-INT32 8x8 SDOT!)
+void quantize_row(const float *x, int M, int K, int8_t *q, float *scales);
+
 // Fused RMSNorm(x, w, eps) -> quantize_k128 directly (no FP32 round-trip)
 void rmsnorm_quantize_k128(
+    const float *x, const float *w, int M, int K, float eps,
+    int8_t *q, float *scales
+);
+
+// Fused RMSNorm(x, w, eps) -> per-row INT8 directly
+void rmsnorm_quantize_row(
     const float *x, const float *w, int M, int K, float eps,
     int8_t *q, float *scales
 );
@@ -95,10 +116,27 @@ void dwconv1d_k9_silu_quantize_k128(
     ThreadPool *pool
 );
 
+void dwconv1d_k9_silu_quantize_row(
+    const float *in, const float *w_kc, const float *bias,
+    int T, int C,
+    int8_t *out_q, float *out_s,
+    ThreadPool *pool
+);
+
 // Main W8A8_K128 GEMM / GEMV dispatcher (multithreaded via pool).
 // max_threads <= 0 uses all threads in pool.
 void gemm_q8_8x4(
     const int8_t *a_q, const float *a_s,
+    const WeightQ8 &W,
+    float *c, int M, int ldc,
+    bool accumulate,
+    ThreadPool *pool,
+    int max_threads = 0
+);
+
+// Pure-INT32 8x8 SDOT GEMM for per-row quantized activations (zero K=128 scale breaks, >525 GOPS on Pi 5!)
+void gemm_q8_row(
+    const int8_t *a_q, const float *a_s_row,
     const WeightQ8 &W,
     float *c, int M, int ldc,
     bool accumulate,
@@ -136,12 +174,47 @@ void fused_dec_ffn_gu_swiglu_q8(
     ThreadPool *pool, int max_threads = 0
 );
 
+// Symmetric 6-bit (Q6_sym_G128, 6.125 bpw) decoder GEMM/GEMV, fused SwiGLU, fused argmax & row dequant!
+void gemm_q6_8x128(
+    const int8_t *a_q, const float *a_s,
+    const WeightQ6 &W,
+    float *c, int M, int ldc,
+    bool accumulate,
+    ThreadPool *pool,
+    int max_threads = 0
+);
+
+void fused_dec_ffn_gu_swiglu_q6(
+    const int8_t *a_q, const float *a_s,
+    const WeightQ6 &W_gu,
+    int H,
+    int8_t *out_q, float *out_s,
+    ThreadPool *pool, int max_threads = 0
+);
+
+int32_t gemv_argmax_q6_8x128(
+    const int8_t *a_q, const float *a_s,
+    const WeightQ6 &W,
+    ThreadPool *pool, int max_threads = 0
+);
+
+void dequant_row_q6_8x128(const WeightQ6 &W, int row, float *out);
+
 // L1D-resident fused FFN Gate+Up GEMM -> SwiGLU -> K=128 INT8 quantize!
 // Eliminates materializing the large [M, 2*H] FP32 intermediate buffer (5.9 MB at 25s).
 // W_gu has shape [2*H, K] where rows [0..H-1] are gate_proj and [H..2*H-1] are up_proj.
 // Writes quantized SwiGLU output directly into out_q [M, H] and out_s [M, H/128].
 void fused_ffn_gu_swiglu_quantize_k128(
     const int8_t *a_q, const float *a_s,
+    const WeightQ8 &W_gu,
+    int M, int H,
+    int8_t *out_q, float *out_s,
+    ThreadPool *pool
+);
+
+// Per-row INT8 input (pure-INT32 8x8 SDOT!) -> L1D SwiGLU -> K=128 INT8 output for ffn_down!
+void fused_ffn_gu_swiglu_row_to_k128(
+    const int8_t *a_q, const float *a_s_row,
     const WeightQ8 &W_gu,
     int M, int H,
     int8_t *out_q, float *out_s,
@@ -158,11 +231,27 @@ void fused_conv_pw1_glu(
     ThreadPool *pool
 );
 
+void fused_conv_pw1_glu_row(
+    const int8_t *a_q, const float *a_s_row,
+    const WeightQ8 &W_pw1,
+    int M, int D,
+    float *out,
+    ThreadPool *pool
+);
+
 // Single-thread tiled GEMM over a contiguous slice of 8-col weight panels [p_begin, p_end)
 // into a local L1D tile dst[M, ldc] (panel p writes columns (p - p_begin)*8 .. +7).
 // Used by fused per-head QKV+SDPA, fused CTC+logsumexp, and tiled 5-tap dilated conv!
 void gemm_panels_tile_q8_8x4(
     const int8_t *a_q, const float *a_s,
+    const WeightQ8 &W,
+    int p_begin, int p_end,
+    float *dst, int M, int ldc,
+    bool accumulate
+);
+
+void gemm_panels_tile_q8_row(
+    const int8_t *a_q, const float *a_s_row,
     const WeightQ8 &W,
     int p_begin, int p_end,
     float *dst, int M, int ldc,
@@ -208,6 +297,19 @@ void axpy_f32_f32(float *dst, const float *v, float alpha, int D);
 // using native ARMv8.2-A vfmaq_f16 with zero heap allocation.
 void attn_head_f16_d128(
     const float *q_f32, const uint16_t *k_f16, const uint16_t *v_f16,
+    int T, float scale, float *scores_scratch, float *out_f32
+);
+
+// L3-resident INT8-K + Sparse-FP16-V single-head cross-attention (D=128):
+// k_packed has shape [T_pad/4, 32, 4, 4] (4 keys packed per 16B SDOT block), k_scales has [T_pad].
+void pack_k4_i8_d128(
+    const float *k_rows, int n_valid,
+    int8_t *k_packed_out, float *k_scales_out
+);
+void attn_head_k8_v16_d128(
+    const float *q_f32,
+    const int8_t *k_packed, const float *k_scales,
+    const uint16_t *v_f16,
     int T, float scale, float *scores_scratch, float *out_f32
 );
 

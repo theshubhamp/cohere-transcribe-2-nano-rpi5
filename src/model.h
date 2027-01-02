@@ -48,21 +48,21 @@ struct EncoderBlockWeights {
 
 struct DecoderLayerWeights {
     const float *self_norm = nullptr;
-    WeightQ8 self_qkv{};            // [2048, 1024]
+    WeightQ6 self_qkv{};            // [2048, 1024] Q6_sym_G128 (6.125 bpw)
     const float *self_qn = nullptr; // [128]
     const float *self_kn = nullptr; // [128]
-    WeightQ8 self_o{};              // [1024, 1024]
+    WeightQ6 self_o{};              // [1024, 1024] Q6_sym_G128
 
     const float *cross_norm = nullptr;
-    WeightQ8 cross_q{};             // [1024, 1024]
-    WeightQ8 cross_kv{};            // [2048, 768] (fused with encoder_bridge!)
+    WeightQ6 cross_q{};             // [1024, 1024] Q6_sym_G128
+    WeightQ8 cross_kv{};            // [2048, 768] (fused with encoder_bridge, run once per clip!)
     const float *cross_qn = nullptr;// [128]
     const float *cross_kn = nullptr;// [128]
-    WeightQ8 cross_o{};             // [1024, 1024]
+    WeightQ6 cross_o{};             // [1024, 1024] Q6_sym_G128
 
     const float *ffn_norm = nullptr;
-    WeightQ8 ffn_gu{};              // [6144, 1024]
-    WeightQ8 ffn_down{};            // [1024, 3072]
+    WeightQ6 ffn_gu{};              // [6144, 1024] Q6_sym_G128
+    WeightQ6 ffn_down{};            // [1024, 3072] Q6_sym_G128
 };
 
 struct BoundaryBlockWeights {
@@ -107,7 +107,7 @@ struct Model {
 
     std::vector<DecoderLayerWeights> dec_layers;
     const float *dec_final_norm = nullptr;
-    WeightQ8 dec_embed_proj{};      // [16384, 1024]
+    WeightQ6 dec_embed_proj{};      // [16384, 1024] Q6_sym_G128 (tied embed + LM head)
 
     AlignmentWeights align{};
 

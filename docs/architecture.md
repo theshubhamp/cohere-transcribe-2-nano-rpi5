@@ -1,6 +1,6 @@
 # Cohere Transcribe 2 Nano — Architecture & Optimization Spec
 
-Reference model: `CohereLabs/cohere-transcribe-2.0-nano` (`CohereAsrV2ForConditionalGeneration`, ~456M params, BF16 Hugging Face `safetensors` = 870 MiB, packed INT8 in-memory arena = 436.8 MiB).
+Reference model: `CohereLabs/cohere-transcribe-2.0-nano` (`CohereAsrV2ForConditionalGeneration`, ~456M params, BF16 Hugging Face `safetensors` = 870 MiB, packed `Q8_8x4` + `Q6_sym_G128` in-memory arena = 419.6 MiB).
 
 ## 1. Audio Frontend (`CohereAsrFeatureExtractor`)
 
@@ -83,4 +83,4 @@ Final encoder norm: `out_norm = RMSNorm(768, eps=2^-32)`.
 - CPU: 4x Arm Cortex-A76 @ 2.4 GHz (ARMv8.2-A: `asimd`, `asimddp` (`SDOT`/`UDOT`), `asimdhp` (`FP16`), no `i8mm` / no `bf16`).
 - Peak INT8 throughput: 2x 128-bit `SDOT` / cycle / core = 32 MACs/cycle/core = 307.2 GMAC/s (614.4 GOPS) across 4 cores.
 - Caches: 64 KB L1D per core, 512 KB L2 per core, 2 MB shared L3.
-- Memory: LPDDR4X-4267 (~17 GB/s peak; **13.43 GB/s** measured single-core streaming on real 64 MiB `mmap` model weights).
+- Memory: LPDDR4X-4267 (~17 GB/s peak; **13.80 GB/s** bare-metal single-core `LDNP` ceiling; **16.1–20.8 GB/s W8-equivalent** achieved on `Q6_sym_G128` decoder projections).

@@ -13,6 +13,7 @@ typedef enum ct2n_dtype {
     CT2N_DTYPE_Q8_8X4     = 1, /* per-channel int8 packed in [N/8, K/4, 8, 4] (NR=8, KR=4); scales in separate F32 tensor */
     CT2N_DTYPE_I32        = 2, /* raw int32 */
     CT2N_DTYPE_U8         = 3, /* raw uint8 / UTF-8 blobs */
+    CT2N_DTYPE_Q6_8X128   = 4, /* symmetric int6 (Q6_sym_G128, 6.125 bpw) packed in [N/8, K/128] blocks of 784B (16x48B nib+hi2 + 16B FP16 scales) */
 } ct2n_dtype;
 
 /* Activation group size for W8A8 SDOT kernels (must divide every K). */
